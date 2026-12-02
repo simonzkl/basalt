@@ -231,9 +231,10 @@ def engine_echo(engine):
     return echo_engine_line
 
 
-def start_asleep_words(sleep_free_ram_mib, multi: bool, can_suspend: bool, known) -> tuple[list[str], str | None]:
-    """The engine words of start-asleep, and why it is off (None: on). `known` is the engine's flags (None: unread)."""
-    why = ("the server loads several models through the router" if multi else
+def start_asleep_words(sleep_free_ram_mib, first: bool, can_suspend: bool, known) -> tuple[list[str], str | None]:
+    """The engine words of start-asleep, and why it is off (None: on). `first`: the model the server loads at start
+    (the only one, or the config's first entry). `known` is the engine's flags (None: unread)."""
+    why = ("only the first model loads at start; the others load at their first request" if not first else
            "the driver cannot suspend a process here" if not can_suspend else
            "this engine has no --start-asleep" if known is not None and "--start-asleep" not in known else None)
     if why is not None:
@@ -246,9 +247,9 @@ def start_asleep_words(sleep_free_ram_mib, multi: bool, can_suspend: bool, known
     return words, None
 
 
-def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
+def build_model(a, cfg: dict, logs, multi: bool, known, first: bool = True) -> Service:
     """The Service of one checked model, unloaded. With several models a numbered vision sidecar waits for its model's
-    turn too."""
+    turn too. `first`: the model loaded at start."""
     from serve.engine import modelfile
     files = cfg.get("tokenizer")
     if files is None:                                   # the mock engine: a directory, or the byte tokenizer without one
@@ -304,7 +305,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         if more_samplers:
             gwords += ["--more-samplers", "on"]
         if a.start_asleep:
-            words, why = start_asleep_words(a.sleep_free_ram_mib, multi, suspend.available(), known)
+            words, why = start_asleep_words(a.sleep_free_ram_mib, first, suspend.available(), known)
             gwords += words
             if why is not None:
                 print(tagged("warning", f"start-asleep is off: {why}; the model loads awake"), flush=True)
@@ -444,7 +445,8 @@ def main() -> int:
         print(tagged("engine", line), flush=True)
     for c in cfgs:
         c["shared_items"], c["name_width"] = shared, width
-    services = [build_model(m[0], cfg, logs, multi, known) for m, cfg in zip(settings, cfgs)]
+    services = [build_model(m[0], cfg, logs, multi, known, first=i == 0)
+                for i, (m, cfg) in enumerate(zip(settings, cfgs))]
     check_models(services)
     router = Router(services, *model_cache_plan(a, services))
     svc = router.front

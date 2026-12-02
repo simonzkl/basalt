@@ -611,6 +611,53 @@ class Preload(Base):
         self.assertIsNone(self.svcs["A"].boot_error)
         self.assertEqual(self.chat("B")[0], 200)
 
+    def start_asleep(self):
+        """Model A with start-asleep: its sleeps are recorded with what the page showed while it went to sleep."""
+        a, svc = self.engines["A"], self.svcs["A"]
+        a.spawn = ("basalt", ["--model", "A", "--start-asleep", "--sleep-free-ram-mib", "8192"], None, None, None)
+        svc.start_asleep = True
+        slept = []
+
+        def sleep(*args, **kwargs):
+            slept.append(svc.loading)
+            a.asleep = True
+            return "asleep"
+        svc.sleep = sleep
+        return a, svc, slept
+
+    def test_start_asleep_puts_the_preloaded_model_to_sleep(self):
+        a, svc, slept = self.start_asleep()
+        self.router.preload(svc)
+        self.wait_until(lambda: self.router.current is svc)
+        self.assertEqual(slept, [True])                                 # loading until asleep, never idle between
+        self.assertEqual(a.spawn[1], ["--model", "A"])                  # a later load fills its tiers as always
+        self.assertFalse(svc.start_asleep)
+
+        def wake(timeout=120.0, vram_check=None):
+            a.asleep = False
+            self.events.append(("wake", "A"))
+            return {}
+        a.wake = wake
+        self.assertEqual(self.chat("A")[0], 200)                        # the first request wakes it, with no load
+        self.assertIn(("wake", "A"), self.events)
+        self.assertEqual(self.order(), [("start", "A")])
+        self.assertEqual(self.chat("B")[0], 200)                        # a later load of another model as always
+        self.assertEqual(slept, [True])
+
+    def test_a_request_waiting_for_the_preload_keeps_it_awake(self):
+        a, svc, slept = self.start_asleep()
+        a.hold_start = True
+        self.router.preload(svc)
+        self.wait_until(lambda: ("start", "A") in self.events)
+        later = {}
+        t = self.chat_later("A", later)
+        self.wait_until(lambda: self.queued() == ["A", "A"])            # the preload's turn and the request's
+        a.gate.set()
+        t.join(10)
+        self.assertEqual(later["A"][0], 200)
+        self.assertEqual(slept, [])
+        self.assertEqual(a.spawn[1], ["--model", "A"])                  # the engine fills its tiers before the request
+
 
 class Page(Base):
     def status(self, name):

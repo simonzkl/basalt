@@ -696,7 +696,8 @@ def build_parser() -> argparse.ArgumentParser:
                          "seconds (Linux; the driver suspends the engine's GPU state)")
     ap.add_argument("--start-asleep", action="store_true",
                     help="load the model at start and put it to sleep at once, its VRAM expert tiers left unfilled: the "
-                         "first request wakes it and fills them (Linux; one model; not with --lazy)")
+                         "first request wakes it and fills them (Linux; with several models, the first one; not with "
+                         "--lazy)")
     ap.add_argument("--sleep-free-ram-mib", type=budget_count, default=None, metavar="MIB",
                     help="RAM left free while the model sleeps, once the driver holds its GPU state in RAM (default "
                          "8192): a model with a RAM copy of its experts gives part of it back to make the room, and the "

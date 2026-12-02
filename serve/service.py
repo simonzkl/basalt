@@ -338,16 +338,19 @@ class Service:
         self.load_kind, self.loading = "weights", True      # from the first poll, not from when the thread gets the fifo
         threading.Thread(target=run, daemon=True).start()
 
-    def _boot_sleep(self) -> None:
+    def _boot_sleep(self, sleep: bool = True) -> None:
         """--start-asleep, once the start-up load is ready: a later load (a restart, an unload's next request) fills its
-        tiers as always, and this one sleeps at once. A request that came first keeps it awake: the engine fills its
-        tiers before that request."""
+        tiers as always, and this one sleeps at once. A request that came first keeps it awake (`sleep` False when the
+        router knows one waits): the engine fills its tiers before that request."""
+        self.start_asleep = False
         spawn_args = getattr(self.engine, "spawn", ("", []))[1]
         while "--start-asleep" in spawn_args:
             spawn_args.remove("--start-asleep")
         while "--sleep-free-ram-mib" in spawn_args:     # sizes only that load: the engine refuses it without the flag
             at = spawn_args.index("--sleep-free-ram-mib")
             del spawn_args[at:at + 2]
+        if not sleep:
+            return
         try:
             out = self.sleep()
         except EngineDied as e:                         # the engine is ended: the next request starts it, awake

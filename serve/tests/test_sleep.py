@@ -225,19 +225,19 @@ class StartAsleepWords(unittest.TestCase):
 
     def test_on(self):
         known = {"--start-asleep", "--sleep-free-ram-mib"}
-        self.assertEqual(start_asleep_words(None, False, True, known),
+        self.assertEqual(start_asleep_words(None, True, True, known),
                          (["--start-asleep", "--sleep-free-ram-mib", str(Service.SLEEP_FREE_RAM_MIB)], None))
-        self.assertEqual(start_asleep_words(16384, False, True, known)[0][-1], "16384")
+        self.assertEqual(start_asleep_words(16384, True, True, known)[0][-1], "16384")
 
     def test_an_engine_without_the_room_flag_gets_only_the_start_flag(self):
-        self.assertEqual(start_asleep_words(None, False, True, {"--start-asleep"}), (["--start-asleep"], None))
+        self.assertEqual(start_asleep_words(None, True, True, {"--start-asleep"}), (["--start-asleep"], None))
 
     def test_off(self):
-        for multi, can_suspend, known, why in ((True, True, None, "several models"),
-                                               (False, False, None, "cannot suspend"),
-                                               (False, True, {"--serve"}, "no --start-asleep")):
+        for first, can_suspend, known, why in ((False, True, None, "only the first model loads at start"),
+                                               (True, False, None, "cannot suspend"),
+                                               (True, True, {"--serve"}, "no --start-asleep")):
             with self.subTest(why=why):
-                words, said = start_asleep_words(None, multi, can_suspend, known)
+                words, said = start_asleep_words(None, first, can_suspend, known)
                 self.assertEqual(words, [])
                 self.assertIn(why, said)
 

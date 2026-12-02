@@ -366,6 +366,12 @@ class Router:
                     self.current = None
                     self.swap["phase"] = "loading"
             new.load()
+            if new.start_asleep:                        # the start-up preload sleeps at once, unless a request waits
+                with self.cv:
+                    wanted = any(turn.svc is new and turn.holds for turn in self.queue)
+                if not wanted:                          # still loading until it sleeps: never shown idle and awake
+                    new.load_kind, new.loading = "weights", True
+                new._boot_sleep(sleep=not wanted)
         except Exception as e:  # noqa: BLE001 - any failure ends in the batch's error, and the server stays up for the others
             print(f"[server] error: {new.model} did not load: {e}", flush=True)
             if waking and getattr(new.engine, "asleep", False) is True:     # a wake that was refused leaves it parked

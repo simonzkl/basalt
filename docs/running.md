@@ -163,7 +163,7 @@ at the load, with a warning, and `--peer-exclusive` tiers are read at the load t
 start, so the card should be free then. It also reads its RAM copy of the experts only up to where the sleep's RAM
 (the GPU state and `--sleep-free-ram-mib`) stays free, so the sleep has little or nothing to give back; the first wake
 reads the rest. A request that comes before the sleep fills the tiers first. Other models load in full and then sleep.
-One model only, not with `--lazy`.
+With several models it applies to the first, the one the server loads at start; not with `--lazy`.
 
 With several models, [`--model-cache-mib`](configuration/models.md#parking-models-in-ram) keeps a model the router switches away from asleep in RAM in the same way, so its next turn wakes it instead of loading it.
 
