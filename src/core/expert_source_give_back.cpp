@@ -14,6 +14,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <memory>
 #include <mutex>
@@ -307,6 +308,20 @@ bool FileExpertSource::read_back(ReadBack& rb, bool registers, std::string& err)
     std::string rerr;
     const auto t0 = std::chrono::steady_clock::now();
     bool read = plan.empty() || loader.run(plan, rerr);
+    if (read && registers) {
+        // The bytes no expert holds (the free places for the swaps, which sit after the experts, and any gap) are
+        // written here, so the registration finds every page in RAM: left to it, it would take them from the OS while
+        // it holds the driver, which RAM short of free pages after a long prompt's file reads makes seconds, and every
+        // CUDA call of the requests waits for it.
+        uint64_t at = rb.from;
+        for (const detail::DroppedPlace& p : rb.places) {
+            if (p.off > at) std::memset(arena + at, 0, (size_t) (p.off - at));
+            if (p.index == detail::DroppedPlace::kFreePlace && p.off + p.bytes > std::max(at, p.off))
+                std::memset(arena + std::max(at, p.off), 0, (size_t) (p.off + p.bytes - std::max(at, p.off)));
+            at = std::max(at, p.off + p.bytes);
+        }
+        if (rb.to > at) std::memset(arena + at, 0, (size_t) (rb.to - at));
+    }
     const auto t1 = std::chrono::steady_clock::now();
     rb.read_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     if (!read) err = "reading the RAM copy back failed: " + rerr;
