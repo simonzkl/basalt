@@ -44,6 +44,13 @@ void advise_hugepages(void* p, uint64_t bytes);
 /// set (they then wait on the standby list as available memory) and does not report a refusal: it is a hint there.
 bool drop_mapped_view(const void* base, uint64_t view_bytes, uint64_t off, uint64_t bytes);
 
+/// Gives the pages of [p, p + bytes) of anonymous memory (`alloc_aligned`) back to the OS: only the whole pages inside
+/// the range, so a page it shares with a neighbour stays. The range then reads zero and takes RAM again once written.
+/// False when the OS refused or has no such call for heap memory (Windows).
+bool discard_pages(void* p, uint64_t bytes);
+/// Whether discard_pages can give pages back on this OS.
+bool can_discard_pages();
+
 /// What backs a host region from `alloc_region`.
 enum class RegionBacking { LargePages, NormalPages };
 

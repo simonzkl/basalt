@@ -1,5 +1,6 @@
 // tests/platform/memory_test.cpp - lock_resident on 256 MiB (or what the locked-memory limit allows), the RAM floor, the
-// file cache decisions and the read-ahead hint on a mapped file view (CPU only, no GPU, no model; one temp file).
+// file cache decisions, the read-ahead hint on a mapped file view and pages given back (CPU only, no GPU, no model; one
+// temp file).
 #include "basalt/platform/memory.hpp"
 
 #include "basalt/platform/file.hpp"
@@ -671,8 +672,38 @@ int hugepages_hint_cases() {
 }
 }  // namespace
 
+// discard_pages on anonymous memory: the whole pages inside the range are given back and read zero, the bytes of the
+// pages it shares with its neighbours stay; Windows has no such call for heap memory and says so.
+int discard_cases() {
+    using namespace basalt::platform;
+    const uint64_t page = system_page_size(), bytes = 16 * page;
+    uint8_t* p = (uint8_t*) alloc_aligned((size_t) bytes, 2ull << 20);
+    if (p == nullptr || page == 0) return 1;
+    std::memset(p, 0xab, (size_t) bytes);
+    const bool got = discard_pages(p + page + 100, 4 * page - 50);   // [page + 100, 5 page + 50): pages 2, 3 and 4
+#if defined(_WIN32)
+    const bool ok = !got && p[3 * page] == 0xab;
+    std::printf("discard pages %-54s -> %s%s\n", "heap memory (Windows)", got ? "ok" : "refused", ok ? "" : "   <-- WRONG");
+#else
+    std::vector<unsigned char> in((size_t) (bytes / page));
+    const bool counted = mincore(p, (size_t) bytes, in.data()) == 0;
+    bool ok = got && counted;
+    for (uint64_t i = 0; i < bytes / page; ++i) ok = ok && ((in[i] & 1) != 0) == (i < 2 || i > 4);
+    for (uint64_t i = 0; i < bytes; ++i) ok = ok && p[i] == ((i >= 2 * page && i < 5 * page) ? 0 : 0xab);
+    std::printf("discard pages %-54s -> %s%s\n", "interior range, partial pages kept", got ? "ok" : "refused",
+                ok ? "" : "   <-- WRONG");
+    const bool small = discard_pages(p + 7 * page + 1, page - 2) && p[7 * page + 1] == 0xab;   // no whole page in it
+    const bool none = discard_pages(nullptr, 4096) && discard_pages(p, 0);
+    std::printf("discard pages %-54s -> %s%s\n", "less than a page, null, zero length", small && none ? "ok" : "refused",
+                small && none ? "" : "   <-- WRONG");
+    ok = ok && small && none;
+#endif
+    free_aligned(p);
+    return !ok;
+}
+
 int main() {
-    int fail_keeps = file_cache_keeps_cases() | ram_reserve_cases() | read_ahead_cases() | drop_view_cases() |
+    int fail_keeps = file_cache_keeps_cases() | ram_reserve_cases() | read_ahead_cases() | drop_view_cases() | discard_cases() |
                     guard_reclaim_cases() | reclaim_due_cases() | exhausted_message_cases() | ram_level_cases() |
                     admit_wait_cases() | guard_pause_cases() | stall_parse_cases() | stop_message_cases() |
                     hugepages_hint_cases();

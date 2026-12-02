@@ -841,6 +841,28 @@ bool drop_mapped_view(const void* base, uint64_t view_bytes, uint64_t off, uint6
 #endif
 }
 
+bool can_discard_pages() {
+#if defined(_WIN32)
+    return false;
+#else
+    return true;
+#endif
+}
+
+bool discard_pages(void* p, uint64_t bytes) {
+    if (p == nullptr || bytes == 0) return true;
+#if defined(_WIN32)
+    return false;
+#else
+    const uintptr_t page = (uintptr_t) system_page_size();
+    if (page == 0) return false;
+    const uintptr_t first = ((uintptr_t) p + page - 1) & ~(page - 1);
+    const uintptr_t last = ((uintptr_t) p + (uintptr_t) bytes) & ~(page - 1);
+    if (last <= first) return true;
+    return madvise((void*) first, (size_t) (last - first), MADV_DONTNEED) == 0;
+#endif
+}
+
 
 // ---------------------------------------------------------------------------------------------------- host regions
 
