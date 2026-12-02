@@ -157,8 +157,9 @@ state does not fit.
 `--start-asleep` loads the model at start and puts it to sleep at once; the page shows it loading until it sleeps.
 Flash-Next does not take the VRAM of its expert cache or of its peer cards' tiers at the load: it backs and reads only
 what a sleep keeps (about 1 GiB of the cache), the sleep reads the cache's other experts into RAM, and the first
-request's wake takes the VRAM and fills the cards from RAM and the file. That needs a segmented cache (an elastic KV
-cache or `--vram-elastic`) and an expert profile; otherwise (or with `--no-pool`, `--no-capture`) the cache is filled
+request's wake takes the VRAM and fills the cards from RAM and the file. That needs a segmented cache (the elastic KV
+cache a server on one GPU has by default, or `--vram-elastic`; a layer split across GPUs has neither) and an
+expert profile (`--expert-profile`, or the one the engine ships for the model); otherwise (or with `--no-pool`, `--no-capture`) the cache is filled
 at the load, with a warning, and `--peer-exclusive` tiers are read at the load too. The cache is still sized from the VRAM free at
 start, so the card should be free then. It also reads its RAM copy of the experts only up to where the sleep's RAM
 (the GPU state and `--sleep-free-ram-mib`) stays free, so the sleep has little or nothing to give back; the first wake
