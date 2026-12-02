@@ -279,6 +279,7 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
 
 void FileExpertSource::close() {
     repin_join();
+    stream_stop();   // the read-back's thread writes into the copy
     if (complement_arena_ != nullptr) {
         if (complement_allocation_.allocation_pinned()) complement_allocation_.reset();
         else if (complement_pinned_ && !complement_partial_) (void) cudaFreeHost(complement_arena_);
@@ -290,13 +291,7 @@ void FileExpertSource::close() {
             else basalt::platform::free_aligned(complement_arena_);
         }
     }
-    if (top_arena_ != nullptr) {
-        if (top_pinned_) (void) cudaFreeHost(top_arena_);
-        else {
-            if (top_locked_ > 0) basalt::platform::unlock_resident(top_arena_, top_locked_);
-            std::free(top_arena_);
-        }
-    }
+    free_region(top_);
     for (const detail::HomeRegion& r : homes_) {
         if (r.pinned) (void) cudaFreeHost(r.arena);
         else {
@@ -307,10 +302,10 @@ void FileExpertSource::close() {
     homes_.clear();
     homes_pending_.clear();
     homes_next_ = 0;
-    top_arena_ = nullptr;
-    top_device_ = nullptr;
-    top_bytes_ = top_locked_ = 0;
-    top_pinned_ = false;
+    top_bytes_ = 0;
+    dropped_.clear();
+    dropped_from_ = kNoComplement;
+    top_dropped_.clear();
     if (xstage_ != nullptr) {
         if (xstage_pinned_) (void) cudaFreeHost(xstage_);
         else std::free(xstage_);
@@ -736,8 +731,30 @@ bool FileExpertSource::plan_cache_complement(
                 return false;
             }
         }
+    // --start-asleep: the reads stop where the RAM the sleep needs stays free (at a boundary no place crosses, as a
+    // sleep gives pages back from); the rest starts as a sleep leaves it.  Only a copy registered after its reads at its
+    // host addresses, as the sleep and the wake handle it.
+    uint64_t load_to = bytes;
+    if (load_free_ > 0 && bytes > 0 && register_arena && !allocation.allocation_pinned() && budget_bytes == 0) {
+        int dev = 0, same_address = 0;
+        uint64_t physical = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&same_address, cudaDevAttrCanUseHostPointerForRegisteredMem, dev) == cudaSuccess &&
+            same_address != 0 && available_memory_bytes(physical)) {
+            const uint64_t room = physical > load_free_ ? physical - load_free_ : 0;
+            if (room < bytes) {
+                std::vector<std::pair<uint64_t, uint64_t>> spares;
+                uint64_t at = spare_at;
+                for (const auto& [b, n] : spare_sizes)
+                    for (int64_t i = 0; i < n; ++i, at += stride(b)) spares.emplace_back(at, b);
+                load_to = detail::resident_split_below(offsets, layer_blob_bytes_, n_expert_, spares, room, 0,
+                                                       basalt::platform::system_page_size());
+            }
+        }
+        (void) cudaGetLastError();
+    }
     std::vector<uint64_t> bounds;   // where a registration the driver refuses whole may be cut: blob starts
-    if (register_arena && !allocation.allocation_pinned()) {
+    if (register_arena && !allocation.allocation_pinned() && load_to == bytes) {
         std::vector<uint64_t> starts;
         for (uint64_t off : offsets) if (off != kNoComplement) starts.push_back(off);
         uint64_t at = spare_at;
@@ -754,7 +771,7 @@ bool FileExpertSource::plan_cache_complement(
     for (int64_t layer = 0; layer < n_layers_; ++layer)
         for (int64_t expert = 0; expert < n_expert_; ++expert) {
             const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
-            if (offsets[index] == kNoComplement) continue;
+            if (offsets[index] == kNoComplement || offsets[index] >= load_to) continue;
             LoadItem it;
             it.file = load_file;
             it.off = file_off_ + layer_offsets_[(size_t) layer] + (uint64_t) expert * layer_blob_bytes_[(size_t) layer];
@@ -766,7 +783,7 @@ bool FileExpertSource::plan_cache_complement(
         }
     pending_complement_ = PendingComplement{0, false, note, pin, pin_t0, alloc_s, read_bytes, lend, n_slots,
                                             lend_from_slot, additional_gpu_pairs.size(), arena != nullptr && pin,
-                                            register_arena, std::move(bounds)};
+                                            register_arena, std::move(bounds), load_to < bytes};
     load_plan.after_reads([this](std::string&) { pin_landed_complement(); return true; });
     complement_arena_ = arena;
     complement_allocation_ = std::move(allocation);
@@ -777,6 +794,8 @@ bool FileExpertSource::plan_cache_complement(
     complement_bytes_ = bytes;
     complement_offsets_ = std::move(offsets);
     ++places_gen_;
+    dropped_.clear();
+    dropped_from_ = kNoComplement;
     complement_pinned_ = false;
     complement_pin_limit_ = 0;
     complement_partial_ = false;
@@ -792,6 +811,13 @@ bool FileExpertSource::plan_cache_complement(
             basalt::log::info("basalt", "FileExpertSource: %lld free places for the adaptive swaps (%zu blob sizes, %.0f MiB)",
                          (long long) spare_free_.size(), spare_sizes.size(), (double) (at - spare_at) / 1048576.0);
     }
+    if (load_to < bytes) {
+        leave_unread(load_to);
+        basalt::log::info("basalt", "FileExpertSource: --start-asleep: the load reads %.2f of the copy's %.2f GiB, leaving "
+                          "%.0f MiB of RAM for the sleep; %llu experts are read from the file until the first wake reads "
+                          "the rest", (double) load_to / 1073741824.0, (double) bytes / 1073741824.0,
+                          (double) load_free_ / 1048576.0, (unsigned long long) dropped_experts());
+    }
     complement_ready_ = true;
     return true;
 }
@@ -800,6 +826,22 @@ void FileExpertSource::pin_landed_complement() {
     PendingComplement& pc = pending_complement_;
     if (!pc.pin_after_reads) return;
     pc.pin_after_reads = false;
+    if (pc.unread_tail) {
+        // as a sleep leaves it: not registered, so the pages given back stay given back; the first wake registers
+        // what is read at its host addresses
+        pc.register_arena = false;
+        complement_device_ = complement_host_;
+        complement_slice_at_.clear();
+        complement_slice_dev_.clear();
+        complement_pinned_ = true;
+        complement_partial_ = true;
+        complement_pin_limit_ = complement_bytes_;
+        complement_locked_ = 0;
+        unpinned_ = true;
+        ++places_gen_;
+        pc.note = "registered at the first wake (--start-asleep)";
+        return;
+    }
     void* arena = complement_arena_;
     const uint64_t bytes = complement_bytes_;
     const uint8_t* device = nullptr;
@@ -911,7 +953,7 @@ const uint8_t* FileExpertSource::host_at(uint64_t off, uint64_t bytes) const {
         const int r = detail::home_region_find(homes_, off, bytes);
         return r < 0 ? nullptr : (const uint8_t*) homes_[(size_t) r].arena + (size_t) (off - homes_[(size_t) r].base);
     }
-    return top_arena_ != nullptr && o2 <= top_bytes_ && bytes <= top_bytes_ - o2 ? (const uint8_t*) top_arena_ + (size_t) o2
+    return top_.arena != nullptr && o2 <= top_bytes_ && bytes <= top_bytes_ - o2 ? (const uint8_t*) top_.arena + (size_t) o2
                                                                                  : nullptr;
 }
 
@@ -930,9 +972,7 @@ bool FileExpertSource::homes_take(const std::vector<std::pair<int32_t, int32_t>>
     }
     if (total == 0) return true;
     // the RAM left over keeps the homes reserve free above the reserve (what the guard stops a request at)
-    const uint64_t budget = basalt::platform::ram_budget();
-    if (total > budget || homes_reserve_ > budget - total) {
-        const uint64_t room = budget > homes_reserve_ ? budget - homes_reserve_ : 0;
+    if (const uint64_t room = homes_room(); total > room) {
         err = "the experts the cache gives back need " + std::to_string((total + (1u << 20) - 1) >> 20) +
               " MiB of RAM, and " + std::to_string(room >> 20) + " MiB are free above the RAM floor";
         return false;
@@ -948,7 +988,7 @@ bool FileExpertSource::homes_take(const std::vector<std::pair<int32_t, int32_t>>
             bytes += layer_blob_bytes_[(size_t) experts[k + n++].first];
         detail::HomeRegion r;
         r.bytes = bytes;
-        if (complement_pinned_ || top_pinned_) {
+        if (complement_pinned_ || top_.pinned) {
             void* arena = nullptr;
             if (cudaHostAlloc(&arena, (size_t) bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
                 void* alias = nullptr;
@@ -970,7 +1010,7 @@ bool FileExpertSource::homes_take(const std::vector<std::pair<int32_t, int32_t>>
                 homes_abort();
                 return false;
             }
-            if (complement_locked_ > 0 || top_locked_ > 0)
+            if (complement_locked_ > 0 || top_.locked > 0)
                 r.locked = basalt::platform::lock_resident(r.arena, bytes).locked_bytes;
         }
         r.base = homes_next_;
@@ -985,6 +1025,25 @@ bool FileExpertSource::homes_take(const std::vector<std::pair<int32_t, int32_t>>
         }
         k += n;
     }
+    return true;
+}
+
+bool FileExpertSource::homes_from_file(const std::vector<std::pair<int32_t, int32_t>>& experts, std::string& err) {
+    std::vector<uint8_t*> dst;
+    if (!homes_take(experts, err, dst)) return false;
+    LoadPlan plan;
+    const int file = fd_ >= 0 ? plan.file_fd(fd_) : plan.file(path_);
+    for (size_t k = 0; k < experts.size(); ++k) {
+        add_read(plan, file, experts[k].first, experts[k].second, dst[k]);
+    }
+    Loader loader;
+    std::string rerr;
+    if (!plan.empty() && !loader.run(plan, rerr)) {
+        err = "reading the experts' RAM homes failed: " + rerr;
+        homes_abort();
+        return false;
+    }
+    homes_commit();
     return true;
 }
 
@@ -1069,6 +1128,11 @@ bool FileExpertSource::exchange_live() const {
     return std::any_of(override_.begin(), override_.end(), [](const uint8_t* p) { return p != nullptr; });
 }
 
+uint64_t FileExpertSource::homes_room() const {
+    const uint64_t budget = basalt::platform::ram_budget();
+    return budget > homes_reserve_ ? budget - homes_reserve_ : 0;
+}
+
 uint64_t FileExpertSource::homes_bytes() const {
     uint64_t n = 0;
     for (const auto& r : homes_) n += r.bytes;
@@ -1078,18 +1142,15 @@ uint64_t FileExpertSource::homes_bytes() const {
 uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>& rank,
                                   const std::function<bool(int32_t, int32_t)>& skip, bool pin, int64_t& count) {
     count = 0;
-    if (!complement_ready_ || top_arena_ != nullptr || !override_.empty() || !staged_.empty()) return 0;
-    basalt::platform::HostMemory hm;
-    const uint64_t avail = basalt::platform::host_available_memory(hm) ? hm.available : 0;
-    if (avail == 0) return 0;
+    if (!complement_ready_ || top_bytes_ > 0 || !override_.empty() || !staged_.empty()) return 0;
     // the experts no tier holds; what of them stays in the file keeps the file cache's floor free beside the reserve
     uint64_t want = 0;
     for (int32_t l = 0; l < (int32_t) n_layers_; ++l)
         for (int32_t e = 0; e < (int32_t) n_expert_; ++e)
             if (complement_offsets_[(size_t) l * (size_t) n_expert_ + (size_t) e] == kNoComplement && !skip(l, e))
                 want += layer_blob_bytes_[(size_t) l];
-    const uint64_t reserve = plan_reserve(basalt::platform::ram_reserve());
-    const uint64_t room = ram_tier_room(avail, reserve + file_cache_keep(avail, reserve, pin, want, file_cache_), pin);
+    const uint64_t room = ram_room(want, pin);
+    if (room == 0) return 0;
     // hottest first, as many as fit
     std::vector<std::pair<int32_t, int32_t>> pick;
     std::vector<uint64_t> at;
@@ -1113,58 +1174,75 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
     for (int32_t l = 0; more && l < (int32_t) n_layers_; ++l)
         for (int32_t e = 0; more && e < (int32_t) n_expert_; ++e) more = consider(l, e);
     if (total == 0) return 0;
-    void* arena = nullptr;
-    const uint8_t* device = nullptr;
-    bool pinned_ok = false;
-    uint64_t locked = 0;
-    if (pin && cudaHostAlloc(&arena, (size_t) total, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
-        void* alias = nullptr;
-        if (cudaHostGetDevicePointer(&alias, arena, 0) == cudaSuccess && alias != nullptr) {
-            device = (const uint8_t*) alias;
-            pinned_ok = true;
-        } else {
-            (void) cudaFreeHost(arena);
-            arena = nullptr;
-        }
-    }
-    (void) cudaGetLastError();
-    if (arena == nullptr) {
-        arena = std::malloc((size_t) total);
-        if (arena == nullptr) return 0;
-        if (pin) locked = basalt::platform::lock_resident(arena, total).locked_bytes;
-    }
+    HostRegion region;
+    if (!alloc_region(total, pin, pin, region)) return 0;
     LoadPlan top_plan;
     const int top_file = fd_ >= 0 ? top_plan.file_fd(fd_) : top_plan.file(path_);
-    for (size_t k = 0; k < pick.size(); ++k) {
-        LoadItem it;
-        it.file = top_file;
-        it.off = file_off_ + layer_offsets_[(size_t) pick[k].first] +
-                 (uint64_t) pick[k].second * layer_blob_bytes_[(size_t) pick[k].first];
-        it.bytes = layer_blob_bytes_[(size_t) pick[k].first];
-        it.host = (uint8_t*) arena + (size_t) at[k];
-        it.count = 0;
-        top_plan.add(it);
-    }
+    for (size_t k = 0; k < pick.size(); ++k)
+        add_read(top_plan, top_file, pick[k].first, pick[k].second, (uint8_t*) region.arena + (size_t) at[k]);
     Loader top_loader;
     std::string read_err;
     if (!top_loader.run(top_plan, read_err)) {
-        if (pinned_ok) (void) cudaFreeHost(arena);
-        else {
-            if (locked > 0) basalt::platform::unlock_resident(arena, locked);
-            std::free(arena);
-        }
+        free_region(region);
         return 0;
     }
-    top_arena_ = arena;
-    top_device_ = device;
+    top_ = region;
     top_bytes_ = total;
-    top_locked_ = locked;
-    top_pinned_ = pinned_ok;
     for (size_t k = 0; k < pick.size(); ++k)
         complement_offsets_[(size_t) pick[k].first * (size_t) n_expert_ + (size_t) pick[k].second] = complement_bytes_ + at[k];
     ++places_gen_;
     count = (int64_t) pick.size();
     return total;
+}
+
+void FileExpertSource::add_read(LoadPlan& plan, int file, int64_t layer, int64_t expert, uint8_t* host) const {
+    LoadItem it;
+    it.file = file;
+    it.off = file_off_ + layer_offsets_[(size_t) layer] + (uint64_t) expert * layer_blob_bytes_[(size_t) layer];
+    it.bytes = layer_blob_bytes_[(size_t) layer];
+    it.host = host;
+    it.count = 0;
+    plan.add(it);
+}
+
+uint64_t FileExpertSource::ram_room(uint64_t want, bool pinned) const {
+    basalt::platform::HostMemory hm;
+    const uint64_t avail = basalt::platform::host_available_memory(hm) ? hm.available : 0;
+    const uint64_t reserve = plan_reserve(basalt::platform::ram_reserve());
+    return ram_tier_room(avail, reserve + file_cache_keep(avail, reserve, pinned, want, file_cache_), pinned);
+}
+
+bool FileExpertSource::alloc_region(uint64_t bytes, bool pin, bool lock, HostRegion& r) {
+    r = HostRegion{};
+    if (pin && cudaHostAlloc(&r.arena, (size_t) bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
+        void* alias = nullptr;
+        if (cudaHostGetDevicePointer(&alias, r.arena, 0) == cudaSuccess && alias != nullptr) {
+            r.device = (const uint8_t*) alias;
+            r.pinned = true;
+        } else {
+            (void) cudaFreeHost(r.arena);
+            r.arena = nullptr;
+        }
+    }
+    (void) cudaGetLastError();
+    if (r.arena == nullptr) {
+        r.arena = std::malloc((size_t) bytes);
+        if (r.arena == nullptr) return false;
+        if (lock) r.locked = basalt::platform::lock_resident(r.arena, bytes).locked_bytes;
+    }
+    return true;
+}
+
+void FileExpertSource::free_region(HostRegion& r) {
+    if (r.arena != nullptr) {
+        if (r.pinned) (void) cudaFreeHost(r.arena);
+        else {
+            if (r.locked > 0) basalt::platform::unlock_resident(r.arena, r.locked);
+            std::free(r.arena);
+        }
+        (void) cudaGetLastError();
+    }
+    r = HostRegion{};
 }
 
 bool FileExpertSource::has_resident(int64_t layer, int64_t expert) const {
@@ -1231,8 +1309,13 @@ uint8_t* FileExpertSource::spare_take(int64_t layer, uint64_t& off) {
 bool FileExpertSource::spare_land(int64_t layer, int64_t out, uint64_t off) {
     if (!complement_ready_ || layer < 0 || out < 0 || layer >= n_layers_ || out >= n_expert_) return false;
     const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) out;
-    if (i >= complement_offsets_.size() || complement_offsets_[i] != kNoComplement ||
-        host_at(off, layer_blob_bytes_[(size_t) layer]) == nullptr) return false;
+    if (i >= complement_offsets_.size() || host_at(off, layer_blob_bytes_[(size_t) layer]) == nullptr) return false;
+    if (complement_offsets_[i] != kNoComplement) {
+        // placed while the swap was in flight (the background read-back published its place): it keeps that one
+        spare_free_.emplace_back(off, layer_blob_bytes_[(size_t) layer]);
+        ++places_gen_;
+        return true;
+    }
     complement_offsets_[i] = off;
     ++exchanges_;
     ++places_gen_;
@@ -1309,6 +1392,13 @@ int64_t FileExpertSource::commit_exchanges() {
         if (src != nullptr && dst != nullptr) {
             if (!done) std::memcpy((uint8_t*) dst, src, (size_t) x.bytes);
             if (detail::exchange_cache_complement(complement_offsets_, x.in, x.out)) ++n;
+            else if (complement_offsets_[x.out] != kNoComplement && complement_offsets_[x.in] == at) {
+                // `out` was placed while the exchange was staged (the background read-back published its place): it
+                // keeps that place, and in's, which holds out's bytes now, is free
+                spare_free_.emplace_back(at, x.bytes);
+                complement_offsets_[x.in] = kNoComplement;
+                ++n;
+            }
         }
         override_[x.out] = nullptr;
     }
@@ -1403,8 +1493,9 @@ bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
         const int r = detail::home_region_find(homes_, complement_offsets_[index], layer_blob_bytes_[(size_t) layer]);
         return r >= 0 && homes_[(size_t) r].pinned;
     }
-    if (complement_offsets_[index] >= complement_bytes_) return top_pinned_;
-    if (!complement_pinned_ || complement_host_ == nullptr) return false;
+    if (complement_offsets_[index] >= complement_bytes_) return top_.pinned;
+    // between SLEEP's unregistering and WAKE's registering again, the loaded copy is ordinary memory
+    if (!complement_pinned_ || unpinned_ || complement_host_ == nullptr) return false;
     // a partial pin (CS-T): only the registered prefix
     return !complement_partial_ ||
            complement_offsets_[index] + layer_blob_bytes_[(size_t) layer] <= complement_pin_limit_;
@@ -1415,11 +1506,12 @@ void FileExpertSource::repin_join() {
     pin_threads_.clear();
 }
 
-// Each range registered by itself: the whole arena (as loaded), or the ranges of an earlier WAKE.
+// Each range registered by itself: the whole arena (as loaded), or the ranges of an earlier WAKE (none when the
+// sleep gave the whole copy back: the wake registered nothing, and only what it read back since).
 void FileExpertSource::unregister_complement() {
     if (complement_allocation_.allocation_pinned()) return;
     if (unpinned_ || complement_arena_ == nullptr) return;
-    if (pin_units_.size() >= 2 && pin_state_) {
+    if (pin_state_) {
         for (size_t i = 0; i + 1 < pin_units_.size(); ++i)
             if (pin_state_[i].load() == 1) (void) cudaHostUnregister((uint8_t*) complement_arena_ + pin_units_[i]);
     } else if (!complement_slice_at_.empty()) {
@@ -1436,6 +1528,8 @@ bool FileExpertSource::unpin_complement(std::string& err) {
         return false;
     }
     if (unpinned_) return true;
+    // a read-back registers its chunks as it goes: they would be left registered, and the copy's ranges cleared below
+    if (streaming()) { err = "the RAM copy is being read back"; return false; }
     if (!complement_ready_ || complement_arena_ == nullptr || !complement_partial_ ||
         complement_pin_limit_ != complement_bytes_ || complement_device_ == nullptr ||
         complement_device_ != complement_host_) {
@@ -1450,6 +1544,7 @@ bool FileExpertSource::unpin_complement(std::string& err) {
     repin_join();
     unregister_complement();
     unpinned_ = true;
+    ++places_gen_;   // no device alias into the copy from here
     pin_units_.clear();   // laid out again at the next WAKE (adaptive swaps may have moved blobs since)
     pin_state_.reset();
     return true;
@@ -1459,31 +1554,51 @@ void FileExpertSource::repin_start(int threads) {
     if (!unpinned_ || !pin_threads_.empty()) return;
     if (pin_units_.empty()) {
         // the ranges end where a blob starts on a page boundary, about 1 GiB apart (a blob never spans two ranges,
-        // so every copy from one stays a copy from registered memory); the last one ends where the load registered
+        // so every copy from one stays a copy from registered memory); the last one ends where the load registered,
+        // or where the pages a sleep gave back and the wake did not read back start (registering those would take
+        // their RAM again; no expert is placed there)
         constexpr uint64_t kPage = 4096, kUnit = 1ull << 30, kHuge = 2ull << 20;
-        const uint64_t end = (complement_bytes_ + kHuge - 1) / kHuge * kHuge;
+        const uint64_t end = std::min((complement_bytes_ + kHuge - 1) / kHuge * kHuge, dropped_from_);
         std::vector<uint64_t> starts;
         for (uint64_t off : complement_offsets_)
-            if (off != kNoComplement && off < complement_bytes_ && off % kPage == 0) starts.push_back(off);
+            if (off != kNoComplement && off < complement_bytes_ && off < end && off % kPage == 0) starts.push_back(off);
         std::sort(starts.begin(), starts.end());
         pin_units_.push_back(0);
         for (uint64_t s : starts)
             if (s >= pin_units_.back() + kUnit) pin_units_.push_back(s);
-        pin_units_.push_back(end);
+        if (end > 0) pin_units_.push_back(end);
+        if (dropped_from_ != kNoComplement)
+            basalt::log::info("basalt", "FileExpertSource: WAKE registers the RAM copy up to %.0f of %.0f MiB in %zu "
+                              "ranges; the pages after it stay given back", (double) end / 1048576.0, (double) complement_bytes_ / 1048576.0,
+                              pin_units_.size() > 0 ? pin_units_.size() - 1 : 0);
     }
     const size_t n = pin_units_.size() - 1;
     pin_state_.reset(new std::atomic<int>[n]);
     for (size_t i = 0; i < n; ++i) pin_state_[i].store(0);
     pin_next_.store(0);
+    // the threads register on the caller's device: a new thread starts on device 0, and a CUDA call there would make
+    // a context on that card when the engine runs on another
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess) {
+        device = -1;
+        (void) cudaGetLastError();
+    }
     for (int t = 0; t < std::max(1, threads); ++t)
-        pin_threads_.emplace_back([this, n] {
+        pin_threads_.emplace_back([this, n, device] {
+            if (device >= 0) (void) cudaSetDevice(device);
             for (;;) {
                 const size_t i = pin_next_.fetch_add(1);
                 if (i >= n) return;
                 const cudaError_t e = cudaHostRegister((uint8_t*) complement_arena_ + pin_units_[i],
                                                        (size_t) (pin_units_[i + 1] - pin_units_[i]),
                                                        cudaHostRegisterPortable | cudaHostRegisterMapped);
-                if (e != cudaSuccess) (void) cudaGetLastError();
+                if (e != cudaSuccess) {
+                    basalt::log::warn("basalt", "FileExpertSource: WAKE: registering %.3f GiB of the RAM copy at %.3f GiB "
+                                      "failed: %s", (double) (pin_units_[i + 1] - pin_units_[i]) / 1073741824.0,
+                                      (double) pin_units_[i] / 1073741824.0,
+                                      cudaGetErrorString(e));
+                    (void) cudaGetLastError();
+                }
                 pin_state_[i].store(e == cudaSuccess ? 1 : 2, std::memory_order_release);
             }
         });
@@ -1514,6 +1629,7 @@ bool FileExpertSource::repin_finish(std::string& err) {
             return false;
         }
     unpinned_ = false;
+    ++places_gen_;
     return true;
 }
 
@@ -1526,13 +1642,13 @@ const uint8_t* FileExpertSource::device_alias(int64_t layer, int64_t expert) con
         const int r = detail::home_region_find(homes_, off, layer_blob_bytes_[(size_t) layer]);
         return r >= 0 ? homes_[(size_t) r].device + (size_t) (off - homes_[(size_t) r].base) : nullptr;
     }
-    if (off >= complement_bytes_) return top_device_ + (size_t) (off - complement_bytes_);
+    if (off >= complement_bytes_) return top_.device + (size_t) (off - complement_bytes_);
     return complement_slice_at_.empty() ? complement_device_ + (size_t) off :
         ram_pin_alias(complement_slice_at_, complement_slice_dev_, off);
 }
 
 bool FileExpertSource::pcie_layer(int64_t layer) const {
-    if (complement_ready_ && complement_pinned_ && complement_device_ != nullptr)
+    if (complement_ready_ && complement_pinned_ && !unpinned_ && complement_device_ != nullptr)
         return layer >= 0 && layer < n_layers_;
     return device_alias(layer, 0) != nullptr;
 }

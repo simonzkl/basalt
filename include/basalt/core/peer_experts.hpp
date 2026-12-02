@@ -50,9 +50,10 @@ public:
               ExpertSource& src, int64_t n_layers, int64_t n_expert, int64_t n_embd, int64_t n_ff, int reserve_mib,
               int64_t max_slots, LoadPlan& reads, std::string& err);
     /// `open` in two steps, for several peers sharing out one ranking: `prepare` takes the card's buffers (no slots),
-    /// `fill` sizes the slots for exactly `pick` and queues those experts' copies in `reads`.
+    /// `fill` sizes the slots for exactly `pick` and queues those experts' copies in `reads`; with `read` false it
+    /// only places them (a start that sleeps before serving: `sleep` gives the slots back unread and `wake` fills them).
     bool prepare(int device, ExpertSource& src, int64_t n_layers, int64_t n_expert, int64_t n_embd, int64_t n_ff, std::string& err);
-    bool fill(const std::vector<std::pair<int32_t, int32_t>>& pick, LoadPlan& reads, std::string& err);
+    bool fill(const std::vector<std::pair<int32_t, int32_t>>& pick, LoadPlan& reads, std::string& err, bool read = true);
     /// Once the queued copies have landed: the first slot read back and compared with its expert's bytes.
     bool verify_fill(std::string& err);
     /// A tier whose owner keeps the experts' places and fills the slots itself: no expert source, no adaptation.
@@ -116,6 +117,11 @@ public:
 
     /// Whether the peer holds (layer, expert) right now.
     bool has(int64_t layer, int64_t expert) const { return res_[(size_t) (layer * n_expert_ + expert)] >= 0; }
+    /// `has`, or placed here by a fill that read nothing and not yet filled by the first wake.
+    bool placed(int64_t layer, int64_t expert) const {
+        const size_t i = (size_t) (layer * n_expert_ + expert);
+        return res_[i] >= 0 || (!placed_.empty() && placed_[i] >= 0);
+    }
 
     /// The device address of (layer, expert)'s blob on the peer, or null when it is not resident.
     const uint8_t* slot_ptr(int64_t layer, int64_t expert) {
@@ -225,6 +231,7 @@ private:
     std::vector<std::pair<int32_t, int32_t>> pending_;   ///< (residency index, slot) once the copies land
     FileExpertSource* fsrc_ = nullptr;                ///< set with --peer-exclusive
     std::vector<std::pair<int32_t, int32_t>> asleep_; ///< (residency index, slot) that `sleep` took out
+    std::vector<int32_t> placed_;   ///< a fill that read nothing: its placement until the first wake fills it
     std::thread wake_thread_;                          ///< `wake` with `ready`: its copies
     bool wake_failed_ = false;
     std::vector<uint8_t> hold_;                       ///< [n_layers * n_expert]: not to be evicted

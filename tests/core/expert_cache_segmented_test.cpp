@@ -1,6 +1,7 @@
 // The segmented expert cache (--vram-elastic).  A shrink gives the last segments' VRAM back to the driver and
 // keeps every slot left exactly as it was (same address, same bytes); a grow maps them again at the same addresses.
-// Uniform and sized slots.  Needs a CUDA device with virtual memory management (exits 77 without one).
+// Uniform and sized slots, and a cache backed only in part at open (a start that sleeps first).  Needs a CUDA device
+// with virtual memory management (exits 77 without one).
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 
@@ -29,6 +30,18 @@ bool fill(basalt::core::ExpertCache& c, int64_t from, int64_t to, int64_t blob) 
         std::fill(b.begin(), b.end(), (uint8_t) (i * 7 + 1));
         if (cudaMemcpy(c.device_slot((int32_t) i), b.data(), (size_t) blob, cudaMemcpyHostToDevice) != cudaSuccess)
             return false;
+    }
+    return true;
+}
+
+// slots [from, to) read zero
+bool zero(const basalt::core::ExpertCache& c, int64_t from, int64_t to, int64_t blob) {
+    std::vector<uint8_t> b((size_t) blob);
+    for (int64_t i = from; i < to; ++i) {
+        if (cudaMemcpy(b.data(), c.device_slot((int32_t) i), (size_t) blob, cudaMemcpyDeviceToHost) != cudaSuccess)
+            return false;
+        for (const uint8_t x : b)
+            if (x != 0) return false;
     }
     return true;
 }
@@ -90,6 +103,25 @@ int main() {
             return fail("slots_within / bytes_of");
         c.close();
         if (c.valid() || c.slots() != 0) return fail("close");
+    }
+    // a start that sleeps first (set_initial_slots): open backs only the segments under the first slots, still reports
+    // every slot until settle, and a grow zeroes the segments it backs for the first time
+    for (int sized = 0; sized < 2; ++sized) {
+        basalt::core::ExpertCache c;
+        c.set_segment_bytes(kSeg);
+        c.set_initial_slots(10);   // 10 MiB and the read-past bytes: two 8 MiB segments
+        std::string err;
+        const bool ok = sized ? c.open_sized(std::vector<int64_t>(kSlots, kBlob), 4, 64, err)
+                              : c.open(kSlots, 4, 64, kBlob, err);
+        if (!ok) return fail("deferred open", err);
+        if (!c.deferred() || c.slots() != kSlots || c.mapped_bytes() != 16ll << 20) return fail("deferred open sizes");
+        c.settle();
+        if (c.deferred() || c.slots() != 16) return fail("settled sizes");
+        uint8_t* const first = c.device_slot(0);
+        if (!zero(c, 0, 16, kBlob) || !fill(c, 0, 16, kBlob)) return fail("the backed slots");
+        if (!c.grow(1ll << 40, err) || c.slots() != kSlots || c.device_slot(0) != first) return fail("deferred grow", err);
+        if (!check(c, 16, kBlob)) return fail("the first slots kept after the grow");
+        if (!zero(c, 16, kSlots, kBlob)) return fail("the slots backed by the grow read zero");
     }
     // the elastic tail: large head segments, granule-sized ones over the last bytes; a shrink by whole granules
     {

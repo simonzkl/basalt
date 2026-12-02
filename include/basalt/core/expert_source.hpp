@@ -105,6 +105,36 @@ int home_region_find(const std::vector<HomeRegion>& regions, uint64_t off, uint6
 /// Whether any expert's place lies in the region.
 bool home_region_used(const HomeRegion& r, const std::vector<uint64_t>& offsets);
 
+/// A place of the RAM copy whose pages a sleep gave back: an expert's (`index` into the offsets) or a free place's.
+struct DroppedPlace {
+    static constexpr size_t kFreePlace = ~size_t{0};
+    uint64_t off = 0, bytes = 0;
+    size_t index = kFreePlace;
+};
+/// The places of the loaded copy, `[0, end)` of the offset space, that overlap `[from, end)`, in offset order: every
+/// expert placed there (offsets[i], its blob `layer_blob_bytes[i / n_expert]` long) and every free place
+/// (`free_places`: offset, bytes).
+std::vector<DroppedPlace> resident_tail_places(const std::vector<uint64_t>& offsets,
+                                               const std::vector<uint64_t>& layer_blob_bytes, int64_t n_expert,
+                                               const std::vector<std::pair<uint64_t, uint64_t>>& free_places,
+                                               uint64_t from, uint64_t end);
+/// The highest page boundary at or below `at` and above `floor` that no place of the loaded copy crosses (an expert,
+/// offsets[i] with its blob `layer_blob_bytes[i / n_expert]` long, or a free place): where a sleep may give its pages
+/// back from. Every range the driver registers then holds whole places (a copy from memory registered as two ranges
+/// fails). `floor` when there is none.
+uint64_t resident_split_below(const std::vector<uint64_t>& offsets, const std::vector<uint64_t>& layer_blob_bytes,
+                              int64_t n_expert, const std::vector<std::pair<uint64_t, uint64_t>>& free_places,
+                              uint64_t at, uint64_t floor, uint64_t page);
+/// How many of `dropped` (in offset order; their pages given back from `from` to `end`) a read-back of at most
+/// `budget` bytes of pages takes back, from the first: whole places only, ending on a page boundary the next place
+/// does not cross (the range is registered by itself), each costing the pages from `from` to that boundary. `to` gets
+/// where the pages still given back then start: that boundary, `from` when none fits, `end` when all do.
+size_t resident_restore_count(const std::vector<DroppedPlace>& dropped, uint64_t from, uint64_t end, uint64_t page,
+                              uint64_t budget, uint64_t& to);
+/// Where the smallest read-back resident_restore_count can take ends (`end` when it takes all): what the background
+/// read-back waits for RAM for before its first chunk.
+uint64_t resident_restore_first(const std::vector<DroppedPlace>& dropped, uint64_t from, uint64_t end, uint64_t page);
+
 }  // namespace detail
 
 
@@ -298,6 +328,36 @@ public:
     /// [p, p + n) is registered (false once a registration was refused); `repin_finish` waits for all of it.
     bool unpin_complement(std::string& err);
     bool complement_unpinned() const { return unpinned_; }
+    /// Whether the RAM copy can give pages back while asleep (drop_resident): one the process allocated, not host VMM
+    /// pinned memory, on an OS with a call for it.
+    bool can_give_back() const;
+    /// The loaded copy's places whose pages are given back (a sleep, or a --start-asleep load that left them unread),
+    /// in offset order: their experts are read from the file until a read-back.
+    const std::vector<detail::DroppedPlace>& given_back() const { return dropped_; }
+    /// SLEEP's RAM give-back, after `unpin_complement` and before WAKE, with nothing reading the copy:
+    /// `drop_resident(want)` gives at least `want` bytes of it back to the OS, from the end of the loaded copy down a
+    /// page at a time, then the top-up region whole; their experts are read from the file meanwhile. Returns the bytes
+    /// given back, fewer with `err` when the copy cannot give more (allocation-pinned, or registered with the driver).
+    /// `restore_resident` (WAKE, before `repin_start`) reads them back from the file in offset order as far as the RAM
+    /// above the reserve takes them; the rest stay with the file until the next WAKE. `restored` gets the bytes read
+    /// back; false with `err` when a read failed (that part stays given back).
+    uint64_t drop_resident(uint64_t want, std::string& err);
+    bool restore_resident(uint64_t& restored, std::string& err);
+    /// The same read-back in the background, after WAKE has registered the copy again: `stream_start` starts a thread
+    /// that reads the given-back pages back a chunk at a time, from where the registration ends, as far as the RAM above
+    /// the reserve takes them (waiting for it when another program holds it), and registers each chunk.
+    /// `stream_publish`, where places may change (between windows, between requests), has the experts of every chunk
+    /// done read from RAM from then on: until then they are read from the file, whose view stays mapped, so no reader
+    /// ever sees a place that is not whole.  `stream_stop` (SLEEP, exit) stops the thread and publishes what it read.
+    /// The bytes published.
+    bool stream_start(std::string& err);
+    uint64_t stream_publish();
+    void stream_stop();
+    bool streaming() const { return stream_thr_.joinable(); }
+    /// The bytes of the RAM copy given back and not read back yet.
+    uint64_t dropped_bytes() const;
+    /// The experts read from the file because a sleep gave their place back.
+    uint64_t dropped_experts() const;
     void repin_start(int threads);
     bool repin_wait(const void* p, uint64_t n) const;
     bool repin_finish(std::string& err);
@@ -333,6 +393,10 @@ public:
     // place joins the free ones (`spare_release`) once it is resident on the GPU: no host copy, no exchange buffer.
     // Call between verify windows (the pool reads the offsets during one).
     void set_spares(int64_t n) { spares_want_ = n; }
+    /// --start-asleep (before plan_cache_complement): the load reads the copy only up to where `bytes` of RAM stay free;
+    /// the rest starts as a sleep leaves it (given back, read from the file) and the first wake reads it back.  The
+    /// copy is then not registered at the load: the wake registers it, as after a sleep.  0: read whole.
+    void set_load_free(uint64_t bytes) { load_free_ = bytes; }
     int64_t spares_free() const { return (int64_t) spare_free_.size(); }
     /// A free place for `layer`'s blob (its host address; `off` its offset), or nullptr.
     uint8_t* spare_take(int64_t layer, uint64_t& off);
@@ -357,6 +421,9 @@ public:
     // and no pool, keep-alive or read-ahead thread reading `blob()`; the place space only grows (a freed region's
     // places are not reused).
     bool homes_take(const std::vector<std::pair<int32_t, int32_t>>& experts, std::string& err, std::vector<uint8_t*>& dst);
+    /// `homes_take` for experts no slot holds the bytes of (a cache filled later, or given up without a copy): their
+    /// homes are read from the file and committed.  False with `err`, nothing taken, when the RAM or a read refuses.
+    bool homes_from_file(const std::vector<std::pair<int32_t, int32_t>>& experts, std::string& err);
     void homes_commit();
     void homes_abort();
     bool home_release(int64_t layer, int64_t expert);
@@ -365,6 +432,9 @@ public:
     /// free less than a region or the RAM cannot take the copy).  Only with no exchange in flight.
     uint64_t homes_compact();
     uint64_t homes_bytes() const;
+    /// The bytes a take may have: the RAM above the reserve less the homes reserve (what `homes_take` asks).
+    uint64_t homes_room() const;
+    bool homes_fit(uint64_t bytes) const { return bytes <= homes_room(); }
     /// RAM above the reserve that a take leaves free (the engine's later allocations).
     void set_homes_reserve(uint64_t bytes) { homes_reserve_ = bytes; }
     /// The shape of the file cache the experts left in the file read through: the top-up leaves its floor free.
@@ -423,11 +493,26 @@ private:
     std::vector<uint64_t> complement_slice_at_;
     std::vector<const uint8_t*> complement_slice_dev_;
     uint64_t complement_bytes_ = 0;
+    /// A region of host memory: page-locked through the driver and mapped (`device`) when that was asked and works,
+    /// else malloc'd, with `locked` bytes of it held in the working set.
+    struct HostRegion {
+        void* arena = nullptr;
+        const uint8_t* device = nullptr;
+        uint64_t locked = 0;
+        bool pinned = false;
+    };
+    /// `bytes` of it: page-locked when `pin`, else malloc'd and held in the working set when `lock`.  False: no memory.
+    static bool alloc_region(uint64_t bytes, bool pin, bool lock, HostRegion& r);
+    /// The RAM `want` more bytes of experts may take now, as the load sized the copy: what is available above the
+    /// reserve, less the file cache's floor while experts stay in the file, and the driver's tracking when `pinned`.
+    /// Any thread.
+    uint64_t ram_room(uint64_t want, bool pinned) const;
+    /// Adds the read of (layer, expert)'s blob from the file (`file`, a file of `plan`) into `host` to `plan`.
+    void add_read(LoadPlan& plan, int file, int64_t layer, int64_t expert, uint8_t* host) const;
+    static void free_region(HostRegion& r);   ///< and resets it
     // the top-up region: offsets from complement_bytes_ on lie in it
-    void* top_arena_ = nullptr;
-    const uint8_t* top_device_ = nullptr;
-    uint64_t top_bytes_ = 0, top_locked_ = 0;
-    bool top_pinned_ = false;
+    HostRegion top_;
+    uint64_t top_bytes_ = 0;
     std::vector<detail::HomeRegion> homes_;
     uint64_t homes_reserve_ = 0;
     FileCache file_cache_;
@@ -440,6 +525,45 @@ private:
     std::vector<uint64_t> complement_offsets_;
     bool complement_pinned_ = false;
     bool unpinned_ = false;                   ///< SLEEP dropped the copy's registration; WAKE puts it back
+    std::vector<detail::DroppedPlace> dropped_;   ///< the loaded copy's places whose pages are given back, offset order
+    uint64_t dropped_from_ = kNoComplement;   ///< those pages are [dropped_from_, drop_end()); kNoComplement: none
+    std::vector<detail::DroppedPlace> top_dropped_;   ///< the top-up region's places while its memory is given back
+    bool top_drop_pinned_ = false, top_drop_locked_ = false;   ///< how that region was held, to hold it so again
+    uint64_t drop_end() const;                ///< the end of the loaded copy's pages a drop may give back
+    uint64_t drop_floor() const;              ///< below this the copy stays registered with the driver
+    bool restore_place(const detail::DroppedPlace& p);   ///< a place read back: its expert's again, or free
+    void leave_unread(uint64_t from);         ///< the copy's places from `from` on start given back (set_load_free)
+    /// A read-back's chunk: the loaded copy's pages [from, to) and their places, or the top-up region in a new arena.
+    struct ReadBack {
+        bool top = false;
+        uint64_t from = 0, to = 0;
+        bool registered = false;              ///< [from, to) registered with the driver, to append to the ranges
+        std::vector<detail::DroppedPlace> places;
+        HostRegion region;                    ///< the top-up region's
+    };
+    /// Reads (and registers) a chunk without changing what readers see: any thread.  False: its pages given back.
+    bool read_back(ReadBack& rb, bool registers, std::string& err);
+    /// The top-up region's `places` (the caller's copy of top_dropped_: the background thread passes its own).  Its
+    /// size and how it was held are read from the members, which nothing changes while a read-back runs (drop_resident
+    /// refuses, and top_up waits until the region is back).
+    bool read_top(ReadBack& rb, const std::vector<detail::DroppedPlace>& places, std::string& err);
+    /// Publishes a chunk read: the main thread, where places may change.
+    void commit_read_back(const ReadBack& rb);
+    void commit_top(const ReadBack& rb);
+    /// Whether the given-back pages may be read back now, and whether what is read must be registered.
+    bool read_back_registers(bool& registers) const;
+    void stream_run(const std::vector<detail::DroppedPlace>& places, const std::vector<detail::DroppedPlace>& top,
+                    uint64_t from, uint64_t end, bool registers);
+    void stream_finish();
+    std::thread stream_thr_;
+    std::mutex stream_mu_;
+    std::condition_variable stream_cv_;
+    bool stream_quit_ = false, stream_done_ = false;   ///< under stream_mu_
+    std::string stream_err_;                         ///< under stream_mu_
+    std::vector<ReadBack> stream_ready_;             ///< under stream_mu_: read, not published yet
+    uint64_t stream_read_ = 0, stream_published_ = 0;
+    std::chrono::steady_clock::time_point stream_t0_{};
+    std::atomic<bool> stream_any_{false};            ///< something for stream_publish to take
     std::vector<uint64_t> pin_units_;         ///< registered again in these ranges: starts into the arena, then the end
     std::unique_ptr<std::atomic<int>[]> pin_state_;   ///< per range: 0 waiting, 1 registered, 2 refused
     std::atomic<size_t> pin_next_{0};
@@ -467,6 +591,7 @@ private:
         bool pin_after_reads = false;   ///< pinned or locked once the reads have landed
         bool register_arena = false;    ///< by a registration with the driver (else a working-set lock)
         std::vector<uint64_t> bounds;   ///< where a refused registration may be cut
+        bool unread_tail = false;       ///< set_load_free left a tail unread: registered at the first wake instead
     } pending_complement_;
     /// Pins the landed copy: registered (mapped) where the driver takes it, the rest locked in the working set.
     void pin_landed_complement();
@@ -484,6 +609,7 @@ private:
     int64_t exchanges_ = 0;
     uint64_t places_gen_ = 0;   ///< places_generation
     int64_t spares_want_ = 0;
+    uint64_t load_free_ = 0;   ///< set_load_free
     std::vector<std::pair<uint64_t, uint64_t>> spare_free_;   // (offset, bytes) of free places
     std::atomic<int64_t> file_reads_{0};
     int64_t reads_ = 0;

@@ -96,6 +96,7 @@ void PeerExperts::close() {
     fetched_groups_ = fetched_rows_ = 0;
     marks_.clear();
     marks_made_ = 0;
+    placed_.clear();
     d_x_ = d_out_ = h_x_ = h_out_ = nullptr;
     d_meta_ = h_meta_ = d_scratch_ = nullptr;
     d_q8_ = nullptr;
@@ -293,7 +294,7 @@ bool PeerExperts::read_until(int64_t m, std::string& err) {
     return ck(cudaEventSynchronize(marks_[(size_t) (m % (int64_t) marks_.size())]), "reading experts", err);
 }
 
-bool PeerExperts::fill(const std::vector<std::pair<int32_t, int32_t>>& pick, LoadPlan& reads, std::string& err) {
+bool PeerExperts::fill(const std::vector<std::pair<int32_t, int32_t>>& pick, LoadPlan& reads, std::string& err, bool read) {
     const auto& lay = basalt::kernels::cpu::expert_layout();
     const int device = device_;
     const int64_t n_layers = n_layers_, n_expert = n_expert_;
@@ -302,8 +303,10 @@ bool PeerExperts::fill(const std::vector<std::pair<int32_t, int32_t>>& pick, Loa
     if (pick.empty()) { err = "peer experts: no room or no expert left for the peer"; close(); return false; }
     std::vector<int64_t> sizes;
     for (const auto& pr : pick) sizes.push_back((int64_t) lay.blob_bytes(pr.first));
-    // in segments, so a sleep can give the slots' VRAM back and take it again at the same addresses
+    // in segments, so a sleep can give the slots' VRAM back and take it again at the same addresses; a fill that reads
+    // nothing backs none of them (the first wake does)
     cache_.set_segment_bytes(512ll << 20);
+    cache_.set_initial_slots(read ? -1 : 0);
     const bool opened = lay.native ? cache_.open_sized(sizes, n_layers, n_expert, err)
                                    : cache_.open((int64_t) pick.size(), n_layers, n_expert, (int64_t) lay.max_blob, err);
     if (!opened) { err = "peer experts: " + err; close(); return false; }
@@ -322,13 +325,18 @@ bool PeerExperts::fill(const std::vector<std::pair<int32_t, int32_t>>& pick, Loa
         pick_slots[i] = slot;
         res_[(size_t) (pr.first * n_expert + pr.second)] = slot;
     }
-    if (!plan_cache_slots(reads, src, cache_, device, pick.data(), pick_slots.data(), (int64_t) pick.size(), err)) {
+    if (read && !plan_cache_slots(reads, src, cache_, device, pick.data(), pick_slots.data(), (int64_t) pick.size(), err)) {
         err = "peer experts: fill failed: " + err;
         close();
         return false;
     }
     first_ = pick.front();
     resident_ = (int64_t) pick.size();
+    if (!read) {   // placed, not read: the slots start given back, as a sleep leaves them, and the wake fills them
+        placed_ = res_;
+        if (!lend(0, asleep_, err)) { close(); return false; }
+        cache_.settle();
+    }
     return true;
 }
 
@@ -781,6 +789,7 @@ bool PeerExperts::give_back_wait(std::vector<std::pair<int32_t, int32_t>>& lent,
     for (const auto& [i, slot] : lent) res_[(size_t) i] = slot;
     loaned_ -= lent.size();
     lent.clear();
+    placed_.clear();
     return true;
 }
 

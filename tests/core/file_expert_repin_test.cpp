@@ -1,7 +1,8 @@
 // The resident expert copy's registration: made once the start's pass has read the copy (nothing is pinned before), then
 // around a sleep: dropped (`unpin_complement`), registered again at the same
 // addresses (`repin_start` / `repin_wait` / `repin_finish`), twice, with the device alias still mapping the
-// same bytes and the bytes unchanged; then a copy out of it into the GPU cache and back.  A synthetic expert file and a
+// same bytes and the bytes unchanged; then sleeps that give the copy's pages back and wakes that read them back from
+// the file (at once and in the background); then a copy out of it into the GPU cache and back.  A synthetic expert file and a
 // small GPU expert cache; needs a CUDA device (exits 77 without one).
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/expert_source.hpp"
@@ -22,6 +23,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -167,6 +169,50 @@ int run() {
             require(registered(src.blob(l, e)) && src.device_alias(l, e) == alias[k], "the same addresses again");
             require(std::memcmp(src.blob(l, e), bytes[k].data(), (size_t) blob) == 0, "the bytes stay");
             require_alias_maps(src.device_alias(l, e), bytes[k].data(), (size_t) blob, "the device alias after a repin");
+        }
+    }
+    // A sleep that gives the copy's pages back (drop_resident) and a wake that reads them back from the file: at once
+    // before the registration, at once after it (the whole copy given back: the wake registers no range of it), and in
+    // the background a chunk at a time.  Every expert reads the file's bytes throughout, and through its device alias
+    // once it is back.
+    auto all_match = [&](const std::string& what) {
+        for (int64_t l = 0; l < layers; ++l)
+            for (int64_t e = 0; e < experts; ++e)
+                require(src.equals_file(l, e, src.blob(l, e)), what + ": an expert reads the file's bytes");
+    };
+    auto all_back = [&](const std::string& what) {
+        require(src.dropped_bytes() == 0, what + ": everything read back");
+        all_match(what);
+        for (int64_t l = 0; l < layers; ++l)
+            for (int64_t e = held; e < experts; ++e) {
+                require(src.has_resident(l, e) && src.pinned(l, e), what + ": back in the registered copy");
+                require_alias_maps(src.device_alias(l, e), src.blob(l, e), (size_t) blob, what.c_str());
+            }
+    };
+    if (!allocation_pinned && host_alias && src.can_give_back()) {
+        const char* names[] = {"read back at once", "the whole copy read back", "read back in the background"};
+        for (int round = 0; round < 3; ++round) {
+            const std::string what = names[round];
+            require(src.unpin_complement(err), what + ": unpin: " + err);
+            std::string note;
+            const uint64_t want = round == 1 ? ~0ull >> 1 : layer_bytes / 2;
+            const uint64_t given = src.drop_resident(want, note);
+            require(given > 0 && src.dropped_experts() > 0, what + ": the copy gives pages back: " + note);
+            all_match(what + ", given back");
+            uint64_t back = 0;
+            if (round == 0) require(src.restore_resident(back, err) && back > 0, what + ": before the registration: " + err);
+            src.repin_start(2);
+            require(src.repin_finish(err), what + ": registered again: " + err);
+            if (round == 1) require(src.restore_resident(back, err) && back > 0, what + ": after the registration: " + err);
+            if (round == 2) {
+                require(src.stream_start(err) && src.streaming(), what + ": the thread starts: " + err);
+                for (int i = 0; i < 6000 && src.streaming(); ++i) {   // 60 s at most
+                    (void) src.stream_publish();
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                require(!src.streaming(), what + ": the thread ends");
+            }
+            all_back(what);
         }
     }
     // a copy out of the registered copy into a slot and back

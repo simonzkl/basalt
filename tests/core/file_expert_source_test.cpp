@@ -365,6 +365,72 @@ void test_home_regions() {
     require(!home_region_used(regions[0], offsets) && home_region_used(regions[1], offsets), "release of the last expert");
 }
 
+void test_resident_drop_plan() {
+    using namespace basalt::core::detail;
+    // two layers of 3 experts, blobs of 3000 and 5000 bytes, pages of 4096; the copy is [0, 20000)
+    const std::vector<uint64_t> blob = {3000, 5000};
+    std::vector<uint64_t> offsets = {0, kNoCacheComplement, 3000, 6000, 11000, kNoCacheComplement};
+    const std::vector<std::pair<uint64_t, uint64_t>> spares = {{16000, 3000}, {19000, 1000}};
+    // the pages from 8192 on: the expert straddling 8192 goes, the one ending below it stays
+    std::vector<DroppedPlace> places = resident_tail_places(offsets, blob, 3, spares, 8192, 20000);
+    require(places.size() == 4, "tail places: count");
+    require(places[0].off == 6000 && places[0].index == 3 && places[0].bytes == 5000, "the expert straddling the start");
+    require(places[1].off == 11000 && places[1].index == 4, "the expert inside");
+    require(places[2].index == DroppedPlace::kFreePlace && places[2].off == 16000 && places[3].off == 19000,
+            "the free places, in offset order");
+    require(resident_tail_places(offsets, blob, 3, spares, 20000, 20000).empty(), "an empty range");
+    // an expert already given back (its offset kNoCacheComplement) is not taken twice
+    offsets[3] = kNoCacheComplement;
+    require(resident_tail_places(offsets, blob, 3, {}, 8192, 20000).size() == 1, "a dropped expert taken again");
+    offsets[3] = 6000;
+
+    // where a sleep may give pages back from: a page boundary no place crosses (a range registered by itself then
+    // holds whole places). Here only 0 is one: 4096 is inside the expert at 3000, 8192 inside the one at 6000.
+    require(resident_split_below(offsets, blob, 3, spares, 20000, 0, 4096) == 0, "no boundary is free of places");
+    require(resident_split_below(offsets, blob, 3, spares, 20000, 8192, 4096) == 8192, "the floor when none is above it");
+    // experts of 4096 bytes back to back from 0, then of 2048 at 12288 and 14336, and one at 18432: every page
+    // boundary up to 20480 is free of places
+    const std::vector<uint64_t> blob4 = {4096, 2048};
+    const std::vector<uint64_t> off4 = {0, 4096, 8192, 12288, 14336, 18432};
+    require(resident_split_below(off4, blob4, 3, {}, 12000, 0, 4096) == 8192, "rounded down to a page");
+    require(resident_split_below(off4, blob4, 3, {}, 12288, 0, 4096) == 12288, "a page boundary at a place's start");
+    require(resident_split_below(off4, blob4, 3, {}, 16384, 0, 4096) == 16384, "a place ending on the boundary");
+    require(resident_split_below(off4, blob4, 3, {}, 20480, 0, 4096) == 20480, "past the last place");
+    // a free place across 16384: down to the boundary below its start
+    const std::vector<uint64_t> gap4 = {0, 4096, 8192, 12288, kNoCacheComplement, 18432};
+    require(resident_split_below(gap4, blob4, 3, {{15000, 2000}}, 16384, 0, 4096) == 12288,
+            "a free place crossing the boundary counts too");
+    require(resident_split_below(gap4, blob4, 3, {{15000, 2000}}, 16384, 14000, 4096) == 14000,
+            "the floor when the boundary below is under it");
+
+    // reading back: a range ends on a page boundary the next place does not cross; it costs the pages from the start
+    // to there. places: 6000+5000, 11000+5000, free 16000+3000, free 19000+1000; from 8192 (as the old plan dropped)
+    uint64_t to = 0;
+    require(resident_restore_count(places, 8192, 20480, 4096, 0, to) == 0 && to == 8192, "no budget");
+    // 12288 is crossed by the place at 11000, 16384 by the one at 16000, 20480 is the end: only all of them fit
+    require(resident_restore_count(places, 8192, 20480, 4096, 8192, to) == 0 && to == 8192,
+            "no boundary before the end is free of places");
+    require(resident_restore_count(places, 8192, 20480, 4096, 1ull << 40, to) == 4 && to == 20480, "all of them");
+    require(resident_restore_first(places, 8192, 20480, 4096) == 20480, "the smallest read-back is all of them");
+    // whole pages: places of 4096 from 8192, then 2048 + 2048
+    const std::vector<DroppedPlace> pl = {{8192, 4096, 2}, {12288, 2048, 3}, {14336, 2048, 4}, {16384, 4096, 5}};
+    require(resident_restore_first(pl, 8192, 20480, 4096) == 12288, "the first place alone");
+    require(resident_restore_count(pl, 8192, 20480, 4096, 4096, to) == 1 && to == 12288, "the first place");
+    require(resident_restore_count(pl, 8192, 20480, 4096, 6143, to) == 1 && to == 12288,
+            "the 2048 at 12288 ends inside the page the next one starts in");
+    require(resident_restore_count(pl, 8192, 20480, 4096, 8192, to) == 3 && to == 16384, "both halves of the page");
+    require(resident_restore_count(pl, 8192, 20480, 4096, 1ull << 40, to) == 4 && to == 20480, "all of them");
+    // a place starting inside the page the last one ends in: that boundary is crossed
+    const std::vector<DroppedPlace> cross = {{8192, 3000, 2}, {11192, 3000, 3}};
+    require(resident_restore_count(cross, 8192, 16384, 4096, 4096, to) == 0 && to == 8192,
+            "the place at 11192 crosses 12288");
+    require(resident_restore_first(cross, 8192, 16384, 4096) == 16384, "only the end is free of places");
+    // a place ending past the end (in the arena's last, shared page) caps at the end
+    const std::vector<DroppedPlace> last = {{20000, 3000, 7}};
+    require(resident_restore_count(last, 16384, 20480, 4096, 4096, to) == 1 && to == 20480, "capped at the end");
+    require(resident_restore_count({}, 16384, 20480, 4096, 0, to) == 0 && to == 20480, "nothing to read back");
+}
+
 void test_cgroup_memory_budget() {
     using namespace basalt::platform;
     constexpr uint64_t GiB = 1ull << 30;
@@ -587,6 +653,7 @@ void test_host_memory_namespaced() {
 int main() {
     try {
         test_home_regions();
+        test_resident_drop_plan();
         test_complement_plan();
         test_resident_lend_region();
         test_resident_exchange();

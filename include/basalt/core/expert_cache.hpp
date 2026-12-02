@@ -148,6 +148,16 @@ public:
     /// segmented too: large segments up to the last `tail_bytes`, then segments of the driver's granularity, so the
     /// tail can be lent to the elastic KV pools one granule at a time (`shrink`/`grow`, same rules as above).
     void set_elastic_tail(int64_t tail_bytes) { tail_req_ = tail_bytes > 0 ? tail_bytes : 0; }
+    /// **A START THAT SLEEPS FIRST.**  Set before `open`/`open_sized` of a segmented arena: only the segments under the
+    /// first `n` slots and the read-past bytes after them are backed at `open`, the rest stays address range only.
+    /// `slots()` still reports every slot until `settle`, so whatever is laid out against the cache sees the whole of
+    /// it; nothing may read a slot past the first `n` until then.  A segment backed for the first time later (`grow`)
+    /// is zeroed then, as `open` zeroes what it backs.  -1 (the default): every segment at `open`.
+    void set_initial_slots(int64_t n) { initial_slots_ = n; }
+    /// Backed only in part since `open` (set_initial_slots), with `slots()` still every slot.
+    bool deferred() const { return deferred_; }
+    /// `slots()` becomes the slots wholly inside the backed segments, as after a `shrink`.
+    void settle();
     /// The bytes of the granule-sized tail (0 when there is none).
     int64_t elastic_bytes() const;
     bool segmented() const { return !segs_.empty(); }
@@ -236,7 +246,7 @@ public:
 
 private:
     int64_t slot_end(int64_t n) const { return off_.empty() ? n * blob_ : (int64_t) off_[(size_t) n]; }
-    bool open_segmented(uint64_t want, std::string& err);
+    bool open_segmented(uint64_t want, uint64_t map_limit, std::string& err);
     void release_segmented();
     uint8_t* base_ = nullptr;
     int64_t live_slots_ = 0;   // slots() - all of them unless shrunk
@@ -249,6 +259,10 @@ private:
     int64_t tail_req_ = 0;   // the elastic tail asked for (0: none)
     int64_t head_end_ = 0;   // where the granule-sized tail segments start
     int64_t mapped_segs_ = 0;   // segments [0, mapped_segs_) are backed
+    int64_t zeroed_segs_ = 0;   // segments [0, zeroed_segs_) were zeroed when first backed
+    int64_t initial_slots_ = -1;   // set_initial_slots (-1: back every segment at open)
+    uint64_t initial_bytes_ = 0;   // open_sized's bytes for those slots, for the open it calls
+    bool deferred_ = false;
     std::vector<int32_t> residency_;   ///< [n_layers * n_expert] -> slot or kNotResident
     int64_t slots_ = 0;
     int64_t n_layers_ = 0;
