@@ -303,6 +303,9 @@ bool FileExpertSource::read_back(ReadBack& rb, bool registers, std::string& err)
         add_read(plan, file, (int64_t) (p.index / (size_t) n_expert_), (int64_t) (p.index % (size_t) n_expert_),
                  arena + (size_t) p.off);
     }
+    // filled with ordinary pages: in RAM as tight as at a wake, the OS stops to compact RAM for each 2 MiB huge page
+    // and mostly fails, giving ordinary pages anyway; huge pages are asked for again once the range is in
+    basalt::platform::advise_no_hugepages(arena + rb.from, rb.to - rb.from);
     Loader loader;
     std::string rerr;
     const auto t0 = std::chrono::steady_clock::now();
@@ -341,6 +344,7 @@ bool FileExpertSource::read_back(ReadBack& rb, bool registers, std::string& err)
         (void) cudaGetLastError();
     }
     if (!read) (void) basalt::platform::discard_pages(arena + rb.from, rb.to - rb.from);
+    basalt::platform::advise_hugepages(arena + rb.from, rb.to - rb.from);
     return read;
 }
 

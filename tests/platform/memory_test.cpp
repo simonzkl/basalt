@@ -667,6 +667,18 @@ int hugepages_hint_cases() {
     std::printf("hugepages hint %-54s -> %s%s\n", "4 MiB 2 MiB-aligned range", intact ? "bytes intact" : "bytes CHANGED",
                 intact ? "" : "   <-- WRONG");
     fail |= !intact;
+    // no huge pages for a part (whole pages inside an unaligned range), then huge pages again: the bytes stay
+    advise_no_hugepages(nullptr, kHuge);
+    advise_no_hugepages(buf, 0);
+    advise_no_hugepages(buf + 123, kHuge);
+    advise_no_hugepages(buf, kBytes);
+    advise_hugepages(buf, kBytes);
+    bool kept = buf[kBytes - 1] == 0xc3;
+    for (uint64_t i = 0; i < kBytes; i += 4096)
+        kept &= buf[i] == (uint8_t) ((i >> 12) * 17u + 3u);
+    std::printf("hugepages hint %-54s -> %s%s\n", "no huge pages, then huge pages again",
+                kept ? "bytes intact" : "bytes CHANGED", kept ? "" : "   <-- WRONG");
+    fail |= !kept;
     free_aligned(buf);
     return fail;
 }

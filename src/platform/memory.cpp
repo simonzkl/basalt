@@ -806,6 +806,20 @@ void advise_hugepages(void* p, uint64_t bytes) {
 #endif
 }
 
+void advise_no_hugepages(void* p, uint64_t bytes) {
+    if (p == nullptr || bytes == 0) return;
+#if defined(_WIN32)
+    (void) p;
+    (void) bytes;
+#else
+    const uintptr_t page = (uintptr_t) system_page_size();
+    if (page == 0) return;
+    const uintptr_t first = ((uintptr_t) p + page - 1) & ~(page - 1);
+    const uintptr_t last = ((uintptr_t) p + (uintptr_t) bytes) & ~(page - 1);
+    if (last > first) (void) madvise((void*) first, (size_t) (last - first), MADV_NOHUGEPAGE);
+#endif
+}
+
 bool drop_mapped_view(const void* base, uint64_t view_bytes, uint64_t off, uint64_t bytes) {
     if (base == nullptr || bytes == 0) return true;
 #if defined(_WIN32)

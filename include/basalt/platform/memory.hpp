@@ -37,6 +37,10 @@ void free_aligned(void* p);
 /// Hints to the OS to back [p, p + bytes) with transparent huge pages when available (MADV_HUGEPAGE on Linux;
 /// no-op on Windows). A hint, never an error; null pointers and ranges smaller than 2 MiB are ignored.
 void advise_hugepages(void* p, uint64_t bytes);
+/// The opposite hint: no transparent huge pages for the whole pages inside [p, p + bytes) (MADV_NOHUGEPAGE on Linux;
+/// no-op on Windows), so filling them takes ordinary pages at once instead of the OS first compacting RAM into huge
+/// ones.  `advise_hugepages` asks for them again.  A hint, never an error; null and empty ranges are ignored.
+void advise_no_hugepages(void* p, uint64_t bytes);
 
 /// Asks the OS to give back what it holds for [off, off + bytes) of a mapped file view that starts at `base` and is
 /// `view_bytes` long: the range widened to whole pages, because those are what can be given back, and clipped to the
