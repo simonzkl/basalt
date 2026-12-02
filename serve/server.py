@@ -234,7 +234,7 @@ def engine_echo(engine):
 def start_asleep_words(sleep_free_ram_mib, first: bool, can_suspend: bool, known) -> tuple[list[str], str | None]:
     """The engine words of start-asleep, and why it is off (None: on). `first`: the model the server loads at start
     (the only one, or the config's first entry). `known` is the engine's flags (None: unread)."""
-    why = ("only the first model loads at start; the others load at their first request" if not first else
+    why = ("only the first model loads at start, this one at its first request" if not first else
            "the driver cannot suspend a process here" if not can_suspend else
            "this engine has no --start-asleep" if known is not None and "--start-asleep" not in known else None)
     if why is not None:
@@ -308,7 +308,8 @@ def build_model(a, cfg: dict, logs, multi: bool, known, first: bool = True) -> S
             words, why = start_asleep_words(a.sleep_free_ram_mib, first, suspend.available(), known)
             gwords += words
             if why is not None:
-                print(tagged("warning", f"start-asleep is off: {why}; the model loads awake"), flush=True)
+                print(tagged("warning", f"start-asleep is off: {why}" + ("; the model loads awake" if first else "")),
+                      flush=True)
         if gbnf_grammar and not has_grammar:
             print(tagged("warning", "--gbnf-grammar is on but this engine has no --grammar; a grammar request gets a 400"),
                   flush=True)
