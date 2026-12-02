@@ -75,6 +75,7 @@ public:
         w.miscounted = false;
         w.into.clear();
         w.shares.clear();
+        w.staged = false;
         w.announced = true;
         basalt::log::info("basalt load", "total %llu", (unsigned long long) w.total);
         print_weights_locked();
@@ -117,7 +118,9 @@ public:
     /// Where the pass will place, in order (`cuda<N>`..., `ram`): announced once, before the first `into`.
     static void stages(const std::vector<std::string>& targets) {
         std::lock_guard<std::mutex> lk(weights_mu());
-        if (!weights().announced || targets.empty()) return;
+        // once per start: a later pass of the loader (a read-back of the RAM copy) places outside the start's count
+        if (!weights().announced || weights().staged || targets.empty()) return;
+        weights().staged = true;
         std::string line;
         for (const std::string& t : targets) line += " " + t;
         basalt::log::info("basalt load", "stages%s", line.c_str());
@@ -167,7 +170,7 @@ private:
     };
     struct W {
         uint64_t total = 0, done = 0, placed = 0, last_done = ~0ull;
-        bool announced = false, miscounted = false;
+        bool announced = false, miscounted = false, staged = false;
         std::string into;
         std::vector<Share> shares;
         Clock::time_point last{};

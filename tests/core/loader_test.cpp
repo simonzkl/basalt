@@ -785,6 +785,49 @@ void cards_first(const TestFile& f) {
     basalt::platform::free_aligned(h);
 }
 
+// The `stages` line is the start's, printed once before its first `into`: a later pass of the loader (a read-back of a
+// RAM copy, its bytes counted elsewhere) prints none.  Last as well: it announces a start's total.
+void stages_once(const TestFile& f) {
+    constexpr uint64_t kLen = 1u << 20;
+    uint8_t* h = (uint8_t*) basalt::platform::alloc_aligned(kLen, 4096);
+    uint8_t* h2 = (uint8_t*) basalt::platform::alloc_aligned(kLen, 4096);
+    check(h != nullptr && h2 != nullptr, "stages once: buffers");
+    const std::string path = (std::filesystem::current_path() / "loader_test_stages.txt").string();
+    std::fflush(stderr);
+    check(std::freopen(path.c_str(), "w", stderr) != nullptr, "stages once: capture the lines");
+    std::string err;
+    LoadPlan start;
+    LoadItem it;
+    it.file = start.file(f.path);
+    it.off = 4096;
+    it.bytes = kLen;
+    it.host = h;
+    start.add(it);
+    Loader loader(1);
+    const bool ok = place_start(loader, start, err);
+    LoadPlan later;
+    it.file = later.file(f.path);
+    it.host = h2;
+    it.count = 0;
+    later.add(it);
+    Loader again(1);
+    const bool ok2 = again.run(later, err);
+    std::fflush(stderr);
+    const std::string after = path + ".after";
+    check(std::freopen(after.c_str(), "w", stderr) != nullptr, "stages once: release the lines");
+    check(ok && ok2 && std::memcmp(h2, f.bytes.data() + 4096, kLen) == 0, "stages once: both passes read");
+    std::ifstream in(path);
+    int stages = 0;
+    for (std::string l; std::getline(in, l);) stages += l.rfind("basalt load: stages", 0) == 0;
+    in.close();
+    check(stages == 1, "stages once: the start's line only");
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    std::filesystem::remove(after, ec);
+    basalt::platform::free_aligned(h);
+    basalt::platform::free_aligned(h2);
+}
+
 }  // namespace
 
 int main() {
@@ -804,6 +847,7 @@ int main() {
     descriptor(f);
     device(f);
     cards_first(f);
+    stages_once(f);
     std::printf("loader_test: %s\n", fails ? "FAIL" : "ok");
     return fails ? 1 : 0;
 }
