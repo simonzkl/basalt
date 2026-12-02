@@ -159,6 +159,7 @@ different RAM tier size can change the text ([precision](../precision/deepseek41
 
 ## Limits
 
-- **Two-card idle sleep** (peer mode) happens only when the GPU state fits in free RAM with 8 GiB to spare. On 121 GiB of RAM, two cards held
-  38 GiB of GPU state against 21 GiB free, so the model stayed awake. One card slept in 1.9 s.
+- **Two-card idle sleep** (peer mode) happens only when the GPU state fits in free RAM with `sleep-free-ram-mib` (8 GiB by
+  default) to spare. On 121 GiB of RAM, two cards held 38 GiB of GPU state against 21 GiB free, so the model stayed awake.
+  One card slept in 1.9 s.
 - **Not measured:** restore drift from the disk tier, and second-card sleep on a larger machine.

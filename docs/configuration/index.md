@@ -67,6 +67,8 @@ Command line `--name`; the Where column says which config block takes it.
 | `lazy` | server | switch | off | Start unloaded; load on the first request. Drops a sidecar encoder. |
 | `idle-unload` | entry | seconds | off | Unload after this long idle. Frees VRAM for other programs. |
 | `idle-sleep` | entry | seconds | off | Sleep after this long idle: VRAM freed, RAM kept, wake in seconds. Linux only. [running](../running.md#sleep---idle-sleep) |
+| `start-asleep` | entry | switch | off | Load at start, then sleep at once; Flash-Next does not take its VRAM expert tiers' VRAM until the first request wakes it. One model, not with `lazy`. Linux only. [running](../running.md#sleep---idle-sleep) |
+| `sleep-free-ram-mib` | entry | MiB | `8192` | RAM left free while the model sleeps, beside the GPU state the driver holds. Flash-Next gives part of its RAM copy of the experts back to make the room and reads it back at the wake; other models stay awake when it does not fit. [running](../running.md#sleep---idle-sleep) |
 | `model-cache-mib` | server | MiB | off | Park a model the router switches away from in RAM, up to this many MiB over all parked models (least recently used out first), so switching back is a RAM copy and not an SSD load. Several models and Linux only. [models](models.md#parking-models-in-ram) |
 | `min-free-vram-mib` | entry | integer | off | Load an unloaded model only when this much VRAM is free; else 503. |
 | `grammar` | entry | switch (`--no-grammar`) | on | Hold tool calls and JSON formats (`json_object`, `json_schema`) to their schema inside the engine. Without it, other JSON formats are refused with 400. |

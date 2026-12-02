@@ -21,8 +21,8 @@ and starts the next, or [parks](#parking-models-in-ram) it.
 - `server`: shared by the whole server: `host`, `port`, `allowed-host`, `cors-origin`, `image-url-host`, `image-dir`,
   `image-remote-only`, `max-payload-mib`, `model-cache-mib`, `lazy`, `open`, `debug`, `request-lines`.
 - An entry takes engine flags and these server options: `gpu`, `vision`, `max-running`, `parallel`, `kv-pool`, `idle-sleep`,
-  `idle-unload`, `min-free-vram-mib`, `fit-max-tokens`, `grammar`, `video-max-tokens`, the reasoning settings and the sampling
-  defaults.
+  `sleep-free-ram-mib`, `start-asleep`, `idle-unload`, `min-free-vram-mib`, `fit-max-tokens`, `grammar`, `video-max-tokens`, the
+  reasoning settings and the sampling defaults.
 - `version` is `2`. A file in the old shape (no `models`) is refused.
 - The command line wins for every model.
 
@@ -76,8 +76,8 @@ back), so parking gains most for a model that loads slowly, such as one with man
 loads in seconds. The budget counts what each parked model holds in RAM (its process and the GPU state the driver moved), not the
 size of its file.
 
-- A swap parks the model it leaves when its state fits: within the budget, with 8 GiB of RAM still free once the state is held (as
-  for `idle-sleep`), and above the floor, which is the highest `ram-reserve-mib` of any model plus 1 GiB. Otherwise that model is
+- A swap parks the model it leaves when its state fits: within the budget, with the model's `sleep-free-ram-mib` (default 8 GiB)
+  of RAM still free once the state is held (as for `idle-sleep`), and above the floor, which is the highest `ram-reserve-mib` of any model plus 1 GiB. Otherwise that model is
   ended as without the setting, and the console says why (`not parked: ...`).
 - Parked models over the budget end least recently used first. A model that alone holds more than the budget is never parked.
 - While models are parked, the server checks the available RAM every 2 s; under the floor it ends the least recently used one
@@ -85,5 +85,8 @@ size of its file.
 - Ending a parked model drops the conversations it held only in RAM; those on disk (`conversation-cache-disk-mib`) stay. A parked
   model that is stopped with the server writes its disk conversations as an engine does at exit.
 - Parked RAM is not free for the loaded model: engines size their RAM tiers from what is free when they load.
+- Parking keeps a model's RAM copy of its experts. A Flash-Next model that gave part of it back at an idle sleep before the
+  swap is parked without that part, and reads it back after the wake that swaps it in; the floor check above may then end a
+  parked model for the room.
 - It needs two or more models. Windows (and any machine whose driver cannot suspend a process) refuses the setting at the start
   (`idle-sleep` only warns there). The start prints `parking`; `/v1/models` shows `parked_mib` for each model when it is on.

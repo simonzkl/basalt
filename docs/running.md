@@ -145,8 +145,25 @@ write always leaves 4 GiB of the volume free. After a restart, a prompt that sta
 ## Sleep: `--idle-sleep`
 
 After the given seconds without requests, the engine frees its VRAM (the driver moves the GPU state to host memory). The process and its
-RAM copy of the experts stay (a dense model has no cache to give back first: the driver moves all its GPU state, both cards' on two cards). The next request wakes it in seconds. Linux only. The server stays awake when the GPU state would not fit in
-free RAM with 8 GiB to spare. `--idle-unload` ends the process instead.
+RAM copy of the experts stay (a dense model has no cache to give back first: the driver moves all its GPU state, both cards' on two cards). The next request wakes it in seconds. Linux only. `--idle-unload` ends the process instead.
+
+The GPU state the driver holds takes RAM, and `--sleep-free-ram-mib` (default 8192) is what stays free beside it. Flash-Next
+makes that room from its RAM copy of the experts, from the end of the copy: first for the experts its VRAM cache gives back,
+which keep a RAM copy so the wake refills the card from RAM, then for the GPU state. After the wake that part is read back
+from the model file in the background while requests run, a chunk at a time, as far as the RAM has room (it waits for room
+another program holds); until its chunk is back an expert is read from the file. Other models stay awake when the GPU
+state does not fit.
+
+`--start-asleep` loads the model at start and puts it to sleep at once; the page shows it loading until it sleeps.
+Flash-Next does not take the VRAM of its expert cache or of its peer cards' tiers at the load: it backs and reads only
+what a sleep keeps (about 1 GiB of the cache), the sleep reads the cache's other experts into RAM, and the first
+request's wake takes the VRAM and fills the cards from RAM and the file. That needs a segmented cache (an elastic KV
+cache or `--vram-elastic`) and an expert profile; otherwise (or with `--no-pool`, `--no-capture`) the cache is filled
+at the load, with a warning, and `--peer-exclusive` tiers are read at the load too. The cache is still sized from the VRAM free at
+start, so the card should be free then. It also reads its RAM copy of the experts only up to where the sleep's RAM
+(the GPU state and `--sleep-free-ram-mib`) stays free, so the sleep has little or nothing to give back; the first wake
+reads the rest. A request that comes before the sleep fills the tiers first. Other models load in full and then sleep.
+One model only, not with `--lazy`.
 
 With several models, [`--model-cache-mib`](configuration/models.md#parking-models-in-ram) keeps a model the router switches away from asleep in RAM in the same way, so its next turn wakes it instead of loading it.
 
