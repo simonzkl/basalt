@@ -1566,7 +1566,7 @@ class ConcurrencyLifecycleResources(unittest.TestCase):
             def can_sleep(self):
                 return True
 
-            def sleep(self, ram_check=None, timeout=120.0):
+            def sleep(self, ram_check=None, ram_short=None, timeout=120.0):
                 return {}
 
             def unload(self):

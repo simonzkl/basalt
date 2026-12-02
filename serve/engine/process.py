@@ -27,7 +27,9 @@ Protocol (one line each):
     `more=1` on a BGEN: another request waits to be admitted, so the engine waits briefly for its lines before its next round.
   * solo in a slot (INFO solo_any_slot=1): `SGEN <slot> <max_new> [k=v ...] <ids>` (SGENI with embeddings) is a GEN on
     that slot's own state, answered like a GEN.
-  * `VRAM [mib]` -> `VRAM k=v ...`; `QUIT` ends the engine.
+  * `VRAM [mib]` -> `VRAM k=v ...`; `SLEEP` and `WAKE` answer the same line; asleep, on an engine with INFO
+    sleep_ram=1, `SLEEP_RAM <bytes>` -> `SLEEP_RAM given_mib=N` (the RAM copy of the experts gave that back until the
+    WAKE); `QUIT` ends the engine.
   * `ENC <image> <out> [<image> <out> ...]` (--vision): one `ENC OK <n> <nx> <ny> <ms>` per image, or `ENC ERR`;
     `ENCV <video> <out> [k=v ...]`: one `ENC OK <groups> <nx> <ny> <ms> <time,...>`, or `ENC ERR`. At start a
     `VIDEO on|off ...` line says whether the encoder reads video.
@@ -306,6 +308,7 @@ class ProcessEngine:
         self.asleep = False              # its GPU state suspended by the driver (sleep/wake)
         self.parked = None               # the VRAM that state held on each card ({gpu: MiB}) from NVML at the sleep; None: unknown
         self.restore_s = 0.0             # the driver's part of the last wake
+        self.ram_given_mib = 0           # the RAM copy of the experts the sleep gave back, read back after the wake
         self.max_context = int(flag_value(args, "--max-context") or 0)   # the engine's own at READY
         self.can_stop = False            # READY <ctx> stop
         self.last = {}
@@ -753,23 +756,43 @@ class ProcessEngine:
     def can_sleep(self) -> bool:
         return suspend.available()
 
-    def sleep(self, ram_check=None, timeout: float = 120.0) -> dict:
-        """SLEEP: the engine gives its expert cache's VRAM back (its experts stay in RAM), then the driver moves the
-        rest of its GPU state to host memory and releases the VRAM. `ram_check()`, asked once the cache is down, says
-        why the rest would not fit in RAM (None: it fits). Caller holds the service FIFO and the control lines.
-        ValueError: not asleep (the engine is as it was)."""
+    def sleep(self, ram_check=None, ram_short=None, timeout: float = 120.0) -> dict:
+        """SLEEP: the engine gives its expert cache's VRAM back (its experts stay in RAM, or with the file when RAM has no
+        room for them), then the driver moves the rest of its GPU state to host memory and releases the VRAM.
+        `ram_check()`, asked once the cache is down, says why the rest would not fit in RAM (None: it fits); when it
+        does not, `ram_short()` says how many MiB of RAM to make, and SLEEP_RAM has the engine's RAM copy of the experts
+        give that much back until the wake reads it back from the file. Caller holds the service FIFO and the control
+        lines. The VRAM line's figures, with `ram_given_mib`. ValueError: not asleep (the engine is as it was)."""
         with self.sleep_lock:
             out = self._vram_command("SLEEP", timeout)
+            self.ram_given_mib = 0
             why = ram_check() if ram_check is not None else None
+            short = ram_short() if why is not None and ram_short is not None else 0
+            if short:
+                try:
+                    given = self._vram_command(f"SLEEP_RAM {int(short) << 20}", timeout, reply="SLEEP_RAM")
+                    self.ram_given_mib = int(given.get("given_mib", 0))
+                    why = ram_check()
+                    if why is not None and self.ram_given_mib:
+                        why += f" after {self.ram_given_mib} MiB of the RAM copy of the experts was given back"
+                except ValueError as e:
+                    why += f"; the RAM copy of the experts gave nothing back ({e})"
             held = None
             if why is None:
                 held = vram.process_by_gpu(self.proc.pid)   # what the driver is about to move out of VRAM, per card
                 why = suspend.suspend(self.proc.pid)
             if why is not None:
-                self._vram_command("WAKE", timeout)
+                try:
+                    self._vram_command("WAKE", timeout)
+                except ValueError as e:                 # its caches could not come back: start it again, as wake()
+                    self._silent(f"the sleep was refused ({why}) and the wake after it failed ({e})")
+                    raise EngineDied(f"the wake after a refused sleep failed: {e}") from None
+                finally:
+                    self.ram_given_mib = 0
                 raise ValueError(why)
             self.parked = held
             self.asleep = True
+            out["ram_given_mib"] = self.ram_given_mib
             return out
 
     def wake(self, timeout: float = 120.0, vram_check=None) -> dict:
@@ -790,6 +813,8 @@ class ProcessEngine:
                     return self._vram_command("WAKE", timeout)
                 except ValueError as e:                 # its caches could not come back: start it again
                     why = str(e)
+                finally:
+                    self.ram_given_mib = 0
             self.asleep = False
             self._silent(why)
             raise EngineDied(why)
@@ -798,8 +823,8 @@ class ProcessEngine:
         """The ids the engine ends a reply on (INFO eos_ids=a,b)."""
         return {int(i) for i in str(self.info.get("eos_ids") or "").split(",") if i}
 
-    def _vram_command(self, command: str, timeout: float) -> dict:
-        """Send a VRAM, SLEEP or WAKE command and read its VRAM line."""
+    def _vram_command(self, command: str, timeout: float, reply: str = "VRAM") -> dict:
+        """Send a VRAM, SLEEP, SLEEP_RAM or WAKE command and read its `reply` line's figures."""
         if not self.alive():
             raise EngineDied("the engine is not running")
         what = command.split()[0]
@@ -820,13 +845,14 @@ class ProcessEngine:
             line = line.strip()
             if line.startswith("ERR"):
                 raise ValueError(line[4:].strip() or f"the engine refused the {what} command")
-            if line.startswith("VRAM "):
+            if line.startswith(reply + " "):
                 out = {}
                 for kv in line.split()[1:]:
                     k, _, v = kv.partition("=")
                     out[k] = int(v) if v.lstrip("-").isdigit() else v
-                self.info.update({k: out[k] for k in ("expert_slots", "vram_free_mib") if k in out})
-                self.info["vram"] = out
+                if reply == "VRAM":
+                    self.info.update({k: out[k] for k in ("expert_slots", "vram_free_mib") if k in out})
+                    self.info["vram"] = out
                 return out
             if time.monotonic() > deadline:
                 self._retire(f"the {what} command timed out")

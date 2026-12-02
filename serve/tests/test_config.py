@@ -420,6 +420,21 @@ class SamplingOptions(unittest.TestCase):
         with self.assertRaises(SystemExit):
             parse([], {"server": {"top_k": -5}})
 
+    def test_start_asleep(self):
+        self.assertFalse(parse([])[0].start_asleep)
+        self.assertTrue(parse(["--start-asleep"])[0].start_asleep)
+        self.assertTrue(parse([], {"server": {"start-asleep": True}})[0].start_asleep)
+        self.assertTrue(parse([], {"engine": {"start-asleep": True}})[0].start_asleep)
+
+    def test_sleep_free_ram(self):
+        self.assertIsNone(parse([])[0].sleep_free_ram_mib)               # unset: the service's default
+        self.assertEqual(parse(["--sleep-free-ram-mib", "16384"])[0].sleep_free_ram_mib, 16384)
+        self.assertEqual(parse([], {"server": {"sleep-free-ram-mib": 0}})[0].sleep_free_ram_mib, 0)
+        self.assertEqual(parse([], {"engine": {"sleep-free-ram-mib": 4096}})[0].sleep_free_ram_mib, 4096)
+        for bad in ("-1", "8 GiB"):
+            with self.assertRaises(SystemExit, msg=bad):
+                parse(["--sleep-free-ram-mib", bad])
+
     def test_values_the_engine_honours(self):
         a = parse(["--top-k", "0", "--seed", "0", "--presence-penalty", "-0.5", "--penalty-last-n", "4096"])[0]
         self.assertEqual(a.sampling_launch, {"top_k": 0, "seed": 0, "presence_penalty": -0.5, "penalty_last_n": 4096})

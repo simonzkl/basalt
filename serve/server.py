@@ -231,6 +231,21 @@ def engine_echo(engine):
     return echo_engine_line
 
 
+def start_asleep_words(sleep_free_ram_mib, multi: bool, can_suspend: bool, known) -> tuple[list[str], str | None]:
+    """The engine words of start-asleep, and why it is off (None: on). `known` is the engine's flags (None: unread)."""
+    why = ("the server loads several models through the router" if multi else
+           "the driver cannot suspend a process here" if not can_suspend else
+           "this engine has no --start-asleep" if known is not None and "--start-asleep" not in known else None)
+    if why is not None:
+        return [], why
+    words = ["--start-asleep"]
+    # the load reads the RAM copy only up to where the sleep's RAM stays free; the first wake reads the rest
+    if known is not None and "--sleep-free-ram-mib" in known:
+        keep = sleep_free_ram_mib if sleep_free_ram_mib is not None else service.Service.SLEEP_FREE_RAM_MIB
+        words += ["--sleep-free-ram-mib", str(int(keep))]
+    return words, None
+
+
 def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     """The Service of one checked model, unloaded. With several models a numbered vision sidecar waits for its model's
     turn too."""
@@ -258,6 +273,8 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         vision = None
         env = child_env(cfg)
         sampling_defaults = {**sampling_defaults_from_config(cfg), **a.sampling_launch}
+        if a.start_asleep and a.lazy:
+            fail("start-asleep loads the model at start; --lazy does not")
         if a.lazy and not multi:
             drop_sidecar_vision(cfg)
         shown = [x for x in cfg["items"] if x not in cfg.get("shared_items", ())]
@@ -286,6 +303,11 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
             more_samplers = False
         if more_samplers:
             gwords += ["--more-samplers", "on"]
+        if a.start_asleep:
+            words, why = start_asleep_words(a.sleep_free_ram_mib, multi, suspend.available(), known)
+            gwords += words
+            if why is not None:
+                print(tagged("warning", f"start-asleep is off: {why}; the model loads awake"), flush=True)
         if gbnf_grammar and not has_grammar:
             print(tagged("warning", "--gbnf-grammar is on but this engine has no --grammar; a grammar request gets a 400"),
                   flush=True)
@@ -321,6 +343,9 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc.logs = logs
     svc.idle_unload_s = a.idle_unload or 0
     svc.idle_sleep_s = a.idle_sleep or 0
+    svc.start_asleep = bool(a.start_asleep) and not a.mock_engine and "--start-asleep" in getattr(engine, "spawn", ("", []))[1]
+    if a.sleep_free_ram_mib is not None:
+        svc.sleep_free_ram_mib = a.sleep_free_ram_mib
     svc.min_free_vram_mib = a.min_free_vram_mib or 0
     svc.reasoning_budget_tokens = a.reasoning_budget_tokens or 0
     svc.answer_room = a.answer_room

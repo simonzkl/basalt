@@ -395,7 +395,11 @@ class Router:
 
         deadline = time.time() + PARK_BUSY_WAIT_S
         while True:
-            out = svc.park(fits)
+            try:
+                out = svc.park(fits)
+            except EngineDied as e:                 # the wake after a refused park failed: the engine is ended
+                why.append(str(e))
+                out = "ended"
             if out != "busy" or time.time() >= deadline:
                 break
             time.sleep(0.1)

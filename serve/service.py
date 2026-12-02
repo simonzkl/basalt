@@ -174,6 +174,8 @@ class Service:
         # GPU sharing, all off by default: idle unload seconds, min free VRAM to load, a command run before loading
         self.idle_unload_s = 0
         self.idle_sleep_s = 0
+        self.start_asleep = False                        # the start-up load is put to sleep at once (--start-asleep)
+        self.sleep_free_ram_mib = self.SLEEP_FREE_RAM_MIB
         self.min_free_vram_mib = 0
         self.before_load = None
         self.vram_reserve = None                         # last POST /v1/vram reserve (None: the start's)
@@ -322,12 +324,39 @@ class Service:
             try:
                 self.load()
             except (EngineDied, GpuBusy):
-                pass                                    # kept in boot_error by ensure_loaded
+                self.loading = False
+                return                                  # kept in boot_error by ensure_loaded
             finally:
                 self.booting = False
+            if self.start_asleep:                       # still loading until it sleeps: never shown idle and awake
+                self.load_kind, self.loading = "weights", True
+            try:
+                if self.start_asleep:
+                    self._boot_sleep()
+            finally:
                 self.loading = False
         self.load_kind, self.loading = "weights", True      # from the first poll, not from when the thread gets the fifo
         threading.Thread(target=run, daemon=True).start()
+
+    def _boot_sleep(self) -> None:
+        """--start-asleep, once the start-up load is ready: a later load (a restart, an unload's next request) fills its
+        tiers as always, and this one sleeps at once. A request that came first keeps it awake: the engine fills its
+        tiers before that request."""
+        spawn_args = getattr(self.engine, "spawn", ("", []))[1]
+        while "--start-asleep" in spawn_args:
+            spawn_args.remove("--start-asleep")
+        while "--sleep-free-ram-mib" in spawn_args:     # sizes only that load: the engine refuses it without the flag
+            at = spawn_args.index("--sleep-free-ram-mib")
+            del spawn_args[at:at + 2]
+        try:
+            out = self.sleep()
+        except EngineDied as e:                         # the engine is ended: the next request starts it, awake
+            print(f"[server] warning: the start-up sleep failed ({e}); the next request starts the model again",
+                  flush=True)
+            return
+        if out != "asleep":
+            print(f"[server] warning: the model did not start asleep ({out}); its expert tiers fill with the first "
+                  "request", flush=True)
 
     def ensure_loaded(self):
         """Start the engine if it is not running, after the before_load hook and VRAM check. Caller holds fifo."""
@@ -641,6 +670,7 @@ class Service:
     def _wake(self):
         """Wake a sleeping engine (caller holds fifo); a failed wake ends it and the next start loads it again."""
         t = time.time()
+        read_back = getattr(self.engine, "ram_given_mib", 0)
         try:
             self.engine.wake(vram_check=self._wake_vram_check)
         except WakeBlocked as e:                        # nothing was touched: it stays asleep until the memory is free
@@ -649,7 +679,9 @@ class Service:
         except (ValueError, EngineDied) as e:
             print(f"[server] warning: waking the model failed ({e}); loading it again", flush=True)
             return
-        print(f"[server] model awake in {time.time() - t:.1f} s (driver restore {self.engine.restore_s:.1f} s)",
+        back = (f"; {read_back} MiB of the RAM copy being read back from the file in the background (the engine log "
+                "says when it is done)") if read_back else ""
+        print(f"[server] model awake in {time.time() - t:.1f} s (driver restore {self.engine.restore_s:.1f} s{back})",
               flush=True)
         if self.vram_reserve is not None and hasattr(self.engine, "vram"):   # a POST /v1/vram that came while it slept
             try:
@@ -681,7 +713,8 @@ class Service:
             time.sleep(0.5)
 
     sleep_refused_at = None                              # the request an idle sleep was last refused after
-    SLEEP_RAM_MARGIN_MIB = 8192                          # RAM left free once the GPU state is in host memory
+    SLEEP_FREE_RAM_MIB = 8192                            # RAM left free once the GPU state is in host memory (default)
+    SLEEP_RAM_SLACK_MIB = 256                            # asked of the RAM copy beyond the shortfall: the readings drift
 
     def sleep(self, idle_for: float | None = None, fits=None, external: bool = False) -> str:
         """Put the engine to sleep between requests: its VRAM released, its process and RAM state kept, the next
@@ -716,7 +749,10 @@ class Service:
                 return "unsupported"
             t = time.time()
             try:
-                self.engine.sleep(ram_check=fits or self._sleep_fits)
+                # parking (`fits`) keeps the model's state in RAM: only the plain sleep has the RAM copy give RAM back,
+                # on an engine that has one to give (INFO sleep_ram=1)
+                gives = not fits and bool((getattr(self.engine, "info", None) or {}).get("sleep_ram"))
+                out = self.engine.sleep(ram_check=fits or self._sleep_fits, ram_short=self._sleep_ram_short if gives else None)
             except ValueError as e:
                 if idle_for is not None:
                     self.sleep_refused_at = self.last_request_at or self.started_at
@@ -727,8 +763,10 @@ class Service:
                 if self.vision is not None and hasattr(self.vision, "unload"):
                     self.vision.unload()
             next_action = "POST /wake reclaims it" if external else "the next request wakes it"
+            given = out.get("ram_given_mib", 0) if isinstance(out, dict) else 0
+            freed = f", {given} MiB of its RAM copy of the experts given back until the wake" if given else ""
             print(f"[server] model asleep{f' after {idle_for:.0f} s idle' if idle_for else ''} in {time.time() - t:.1f} s: "
-                  f"its VRAM is free, {next_action}", flush=True)
+                  f"its VRAM is free{freed}, {next_action}", flush=True)
             return "asleep"
         finally:
             if ctl is not None:
@@ -751,18 +789,36 @@ class Service:
         finally:
             self.fifo.release()
 
-    def _sleep_fits(self) -> str | None:
-        """Whether the GPU memory the engine still holds fits in RAM with the margin left; None if so, else why not."""
+    def _sleep_ram(self) -> tuple[int | None, int | None]:
+        """The free RAM and the GPU memory the engine still holds (what the driver moves to RAM), in MiB; None unread."""
         pid = getattr(getattr(self.engine, "proc", None), "pid", None)
         used = vram.process_mib(pid) if pid else None    # the engine's own memory: what the driver moves to RAM
         if used is None:
             used = self.used_vram_mib()
-        avail = available_ram_mib()
+        return available_ram_mib(), used
+
+    def _sleep_fits(self) -> str | None:
+        """Whether the GPU memory the engine still holds fits in RAM with sleep_free_ram_mib left; None if so, else
+        why not."""
+        avail, used = self._sleep_ram()
         if used is None or avail is None:
             return None if avail is not None else "RAM unreadable"
-        if avail - used < self.SLEEP_RAM_MARGIN_MIB:
-            return f"RAM: {avail} MiB free, {used} MiB of GPU state to hold and {self.SLEEP_RAM_MARGIN_MIB} MiB to keep"
+        if avail - used < self.sleep_free_ram_mib:
+            return f"RAM: {avail} MiB free, {used} MiB of GPU state to hold and {self.sleep_free_ram_mib} MiB to keep"
         return None
+
+    def _sleep_ram_short(self) -> int:
+        """The MiB of RAM the engine's RAM copy of the experts gives back so its GPU state fits with sleep_free_ram_mib
+        left free (0: it fits, or a reading is unknown)."""
+        avail, used = self._sleep_ram()
+        if used is None or avail is None:
+            return 0
+        short = used + self.sleep_free_ram_mib - avail
+        if short <= 0:
+            return 0
+        print(f"[server] sleep: {avail} MiB of RAM free, {used} MiB of GPU state to hold and {self.sleep_free_ram_mib} MiB "
+              f"to keep: asking the RAM copy of the experts for {short + self.SLEEP_RAM_SLACK_MIB} MiB", flush=True)
+        return short + self.SLEEP_RAM_SLACK_MIB
 
     def used_vram_mib(self) -> int | None:
         """VRAM in use on the engine's GPUs from NVML (every process on them); None when unreadable."""

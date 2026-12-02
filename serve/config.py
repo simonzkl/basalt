@@ -21,7 +21,8 @@ CONFIG_PATHS = ("model", "tokenizer", "image-dir")       # relative to the confi
 # a model entry's own, and what it may also inherit from the top-level "engine"; other server options are the server's
 ENTRY_OPTIONS = frozenset({"model", "alias"})
 MODEL_OPTIONS = frozenset({
-    "gpu", "gpu-mode", "gpu-share", "vision", "parallel", "max-running", "kv-pool", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
+    "gpu", "gpu-mode", "gpu-share", "vision", "parallel", "max-running", "kv-pool", "idle-sleep", "sleep-free-ram-mib",
+    "start-asleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
     "grammar", "reasoning-effort", "reasoning-budget-tokens", "thinking-loop-tokens", "answer-room", "temperature", "top-p", "top-k", "min-p",
     "presence-penalty", "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed", "video-max-tokens"})
 GRAMMAR_DEFAULT = True                      # the `grammar` option when neither the file nor the command line sets it
@@ -550,7 +551,7 @@ def parallel_count(text: str) -> int:
 
 
 def budget_count(text: str) -> int:
-    """argparse type: a token count, a whole number >= 0 (0: none)."""
+    """argparse type: a whole number >= 0, of tokens or MiB (0: none)."""
     try:
         n = int(text)
     except ValueError:
@@ -693,6 +694,13 @@ def build_parser() -> argparse.ArgumentParser:
                     help="put the model to sleep after this many seconds without requests: its VRAM is freed, its RAM "
                          "copy, conversations and learned expert placement stay, and the next request wakes it in a few "
                          "seconds (Linux; the driver suspends the engine's GPU state)")
+    ap.add_argument("--start-asleep", action="store_true",
+                    help="load the model at start and put it to sleep at once, its VRAM expert tiers left unfilled: the "
+                         "first request wakes it and fills them (Linux; one model; not with --lazy)")
+    ap.add_argument("--sleep-free-ram-mib", type=budget_count, default=None, metavar="MIB",
+                    help="RAM left free while the model sleeps, once the driver holds its GPU state in RAM (default "
+                         "8192): a model with a RAM copy of its experts gives part of it back to make the room, and the "
+                         "wake reads it back from the file")
     for key, text in (
             ("temperature", "0 = greedy; higher is more random"),
             ("top-p", "nucleus cutoff, 0 < value <= 1 (1 = off)"),
