@@ -305,11 +305,15 @@ bool FileExpertSource::read_back(ReadBack& rb, bool registers, std::string& err)
     }
     Loader loader;
     std::string rerr;
+    const auto t0 = std::chrono::steady_clock::now();
     bool read = plan.empty() || loader.run(plan, rerr);
+    const auto t1 = std::chrono::steady_clock::now();
+    rb.read_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     if (!read) err = "reading the RAM copy back failed: " + rerr;
     if (read && registers) {   // the copy's next range: registered and read at its host address, as the rest
         const cudaError_t e = cudaHostRegister(arena + rb.from, (size_t) (rb.to - rb.from),
                                                cudaHostRegisterPortable | cudaHostRegisterMapped);
+        rb.register_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
         void* dev = nullptr;
         const bool same = e == cudaSuccess && cudaHostGetDevicePointer(&dev, arena + rb.from, 0) == cudaSuccess &&
                           dev == (void*) (arena + rb.from);
@@ -487,17 +491,27 @@ void FileExpertSource::stream_run(const std::vector<detail::DroppedPlace>& place
     for (const auto& p : places) experts_total += p.index != detail::DroppedPlace::kFreePlace;
     for (const auto& p : top) experts_total += p.index != detail::DroppedPlace::kFreePlace;
     uint64_t done = 0;
+    double read_ms = 0, register_ms = 0, register_max_ms = 0;   // the chunks' file reads and registrations so far
     auto said_at = std::chrono::steady_clock::now();
-    auto progress = [&](size_t experts, uint64_t bytes) {
+    auto progress = [&](const ReadBack& rb, size_t experts, uint64_t bytes) {
         experts_read += experts;
         done += bytes;
+        read_ms += rb.read_ms;
+        register_ms += rb.register_ms;
+        register_max_ms = std::max(register_max_ms, rb.register_ms);
+        // a registration holds the driver while it pins the pages: a long one can hold up the GPU work around it
+        if (rb.register_ms >= 250.0)
+            basalt::log::info("basalt", "FileExpertSource: the read-back registered %.0f MiB in %.0f ms", mib_of(bytes),
+                              rb.register_ms);
         const auto now = std::chrono::steady_clock::now();
         if (now - said_at < std::chrono::seconds(5) || done >= total) return;
         said_at = now;
         const double s = std::chrono::duration<double>(now - stream_t0_).count();
-        basalt::log::info("basalt", "FileExpertSource: read-back %.0f of %.0f MiB (%.0f%%), %.2f GB/s, %zu of %zu experts",
+        basalt::log::info("basalt", "FileExpertSource: read-back %.0f of %.0f MiB (%.0f%%), %.2f GB/s, %zu of %zu experts; "
+                          "reading %.0f ms, registering %.0f ms (the longest %.0f ms)",
                           mib_of(done), mib_of(total), total > 0 ? 100.0 * (double) done / (double) total : 100.0,
-                          s > 0 ? (double) done / 1e9 / s : 0.0, experts_read, experts_total);
+                          s > 0 ? (double) done / 1e9 / s : 0.0, experts_read, experts_total, read_ms, register_ms,
+                          register_max_ms);
     };
     auto experts_of = [](const ReadBack& rb) {
         size_t n = 0;
@@ -538,7 +552,7 @@ void FileExpertSource::stream_run(const std::vector<detail::DroppedPlace>& place
             break;
         }
         const uint64_t to = rb.to;
-        progress(experts_of(rb), to - from);
+        progress(rb, experts_of(rb), to - from);
         {
             std::lock_guard<std::mutex> lk(stream_mu_);
             stream_read_ += to - from;

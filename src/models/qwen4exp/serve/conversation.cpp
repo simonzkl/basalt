@@ -540,9 +540,24 @@ int QfnRuntime::init_conversations() {
     part_next = std::vector<int64_t>(stages.size() + 1, INT64_MAX);
 
     // live progress inside a chunk: PL <estimated position> <prompt tokens> <ms> <tokens/s>, at most twice a second
-    sp.on_layer = [&, last_ms = 0.0](int64_t layers_done, int64_t n_layers, int64_t T, int64_t p0) mutable {
+    sp.on_layer = [&, last_ms = 0.0, layer_ms = 0.0, layer_stats = basalt::prefill::PrefillStats{}](
+                      int64_t layers_done, int64_t n_layers, int64_t T, int64_t p0) mutable {
         if (pp_total <= 0 || layers_done <= 0 || n_layers <= 0) return;
         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
+        // after a wake: a layer that took long while the RAM copy is read back says where its time went (the live
+        // progress below moves only between layers)
+        if (!multi_gpu && src.streaming()) {
+            const basalt::prefill::PrefillStats& now = sp.stats();
+            if (ms - layer_ms >= 1000.0 && layer_ms > 0.0)
+                basalt::log::info("basalt serve", "a prompt layer took %.0f ms during the read-back: %lld experts "
+                                  "streamed (%lld from RAM by DMA), %.0f ms of it staging them; %.0f MiB not read back yet",
+                                  ms - layer_ms, (long long) (now.experts_streamed - layer_stats.experts_streamed),
+                                  (long long) (now.experts_dma - layer_stats.experts_dma),
+                                  now.ms_experts_host - layer_stats.ms_experts_host,
+                                  (double) src.dropped_bytes() / 1048576.0);
+            layer_stats = now;
+        }
+        layer_ms = ms;
         if (ms - last_ms < 500.0 && ms >= last_ms) return;
         last_ms = ms;
         const int64_t at = p0 + T * layers_done / n_layers;

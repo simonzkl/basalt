@@ -538,6 +538,7 @@ private:
         bool top = false;
         uint64_t from = 0, to = 0;
         bool registered = false;              ///< [from, to) registered with the driver, to append to the ranges
+        double read_ms = 0, register_ms = 0;  ///< how long the file read and the registration took
         std::vector<detail::DroppedPlace> places;
         HostRegion region;                    ///< the top-up region's
     };
