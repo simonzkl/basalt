@@ -6,6 +6,10 @@
 
 namespace basalt::models::qwen4exp {
 
+/// The expert cache's slots a VRAM shrink (a sleep, a lend) never gives up, besides the prompt path's smallest loan;
+/// a start that sleeps before serving reads only these at its load.
+inline constexpr int64_t kCacheKeptSlots = 128;
+
 struct Options : CommonOptions {
     int64_t ple_row_cache = 1 << 20;   ///< bounded row cache (rows of 90 B); 0 disables
     int ple_inflight = 256;   // the prompt path reads a chunk's rows at once, so the SSD stays busy

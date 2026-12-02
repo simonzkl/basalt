@@ -225,7 +225,9 @@ public:
     bool slot_ready(int b) override { return kv_wait.empty() || !kv_wait[(size_t) b]; }
     void probe_command(const std::string& line, std::string& e) override;
     void sleep_command(bool down, std::string& e) override;
-    void between_requests(const std::string& line) override;
+    bool gives_ram_back() const override { return srcp == &src && src.can_give_back(); }
+    uint64_t sleep_ram(uint64_t bytes, std::string& note) override;
+    bool between_requests(const std::string& line) override;
     Flow run_request() override;
     int batch_check();
     bool slot0_solo() const override { return slot0_is_solo; }
@@ -383,6 +385,7 @@ private:
     int S_mtp{};
     std::vector<int32_t> res_at_start{};
     std::vector<int32_t> peer_at_start{};
+    bool start_placement_due = false;   // --start-asleep: the placement above is taken when the tiers first fill
     std::vector<int32_t> prof_rank_start{};
     int64_t rounds{};
     std::optional<basalt::spec::SuffixDrafter> sfx;
@@ -478,8 +481,17 @@ private:
     int32_t loan_plan(int64_t live, int64_t& chunk);
     void relend();
     bool home_given_up(int64_t live, std::string& e);
+    bool make_home_room(size_t n, uint64_t need);
+    void home_evicted_from_file();
+    bool sleeping_down = false;   // SLEEP's shrink: experts the RAM cannot take are left to the file
+    bool boot_asleep = false;     // --start-asleep: the tiers are unfilled until a SLEEP, a WAKE or a request
+    long long vram_posted_mib = -1;   // the reserve the last `VRAM <mib>` set (the server's POST /v1/vram), or none
+    int boot_shrink();
+    bool boot_wake(std::string& e);
+    void note_start_placement();
     bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr) override;
     int64_t cache_floor_slots();
+    int64_t shrink_floor_slots();
     int64_t kv_ceiling();
     void kv_ceiling_note() override;
     bool move_routed_below(int64_t first, const char* why, std::string& e,

@@ -35,6 +35,54 @@ void QfnRuntime::relend() {   // the prompt path's loan: the end of the slots le
     p.first_now = -1;   // laid out again at the next loan
 }
 
+// SLEEP keeps the cache's experts in RAM: when the RAM above its floor cannot take `n` of them (`need` bytes), the
+// RAM copy gives back as much of its end (the coldest experts, when it holds fewer than all) as they need, and the
+// wake reads it back.  Whether they fit now.
+bool QfnRuntime::make_home_room(size_t n, uint64_t need) {
+    if (const uint64_t room = src.homes_room(); need > room) {
+        // its pages go back only once the driver no longer holds them (the cache's copies are synchronized by now)
+        std::string uerr, derr;
+        if (!src.complement_unpinned() && !src.unpin_complement(uerr))
+            basalt::log::warn("basalt serve", "SLEEP: the RAM copy stays registered (%s)", uerr.c_str());
+        constexpr uint64_t kSlack = 64ull << 20;   // the free RAM moves a little between two readings
+        const uint64_t given = src.drop_resident(need - room + kSlack, derr);
+        basalt::log::info("basalt serve", "SLEEP: %zu experts from the cache need %.0f MiB of RAM, %.0f MiB were free "
+                          "above its floor: the RAM copy gave back %.0f MiB for them%s%s", n,
+                          (double) need / 1048576.0, (double) room / 1048576.0, (double) given / 1048576.0,
+                          derr.empty() ? "" : " (", derr.empty() ? "" : (derr + ")").c_str());
+    }
+    if (src.homes_fit(need)) return true;
+    // the file holds the same bytes: the wake refills their slots from there
+    basalt::log::warn("basalt serve", "SLEEP: %zu experts from the cache (%.0f MiB) are left to the file: the RAM "
+                      "above its floor has no room for them", n, (double) need / 1048576.0);
+    return false;
+}
+
+// The cache's experts a shrink took out without a RAM copy (a start that sleeps first, or a sleep that found no
+// room): SLEEP reads them into RAM homes from the file, so the wake refills their slots from RAM.
+void QfnRuntime::home_evicted_from_file() {
+    if (!src.complement_ready()) return;
+    std::vector<std::pair<int32_t, int32_t>> give;
+    uint64_t need = 0;
+    for (const auto& [i, slot] : vram_evicted) {
+        const int64_t layer = (int64_t) i / g.n_expert, ex = (int64_t) i % g.n_expert;
+        if (host_res[(size_t) i] >= 0 || src.has_resident(layer, ex)) continue;
+        give.emplace_back((int32_t) layer, (int32_t) ex);
+        need += (uint64_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer);
+    }
+    if (give.empty() || !make_home_room(give.size(), need)) return;
+    const auto t0 = Clock::now();
+    std::string e;
+    if (!src.homes_from_file(give, e)) {
+        basalt::log::warn("basalt serve", "SLEEP: %zu experts from the cache stay with the file (%s)", give.size(),
+                          e.c_str());
+        return;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    basalt::log::info("basalt serve", "SLEEP: %zu experts from the cache read into RAM from the file (%.0f MiB in %.0f "
+                      "ms, %.2f GB/s)", give.size(), (double) need / 1048576.0, ms, ms > 0 ? (double) need / 1e6 / ms : 0.0);
+}
+
 // The resident RAM mode holds only the experts no slot holds, so an expert in a slot about to go has no RAM
 // copy: it is copied from its slot into a RAM home first and read from there like the compact copy's.  Refused
 // (nothing copied) when the RAM above the floor cannot take them.  `live`: the slots that stay.
@@ -56,6 +104,11 @@ bool QfnRuntime::home_given_up(int64_t live, std::string& e) {
         }
     }
     if (give.empty()) return true;
+    if (sleeping_down) {
+        uint64_t need = 0;
+        for (const auto& [l, ex] : give) need += (uint64_t) basalt::kernels::cpu::expert_layout().blob_bytes(l);
+        if (!make_home_room(give.size(), need)) return true;
+    }
     std::vector<uint8_t*> dst;
     if (!src.homes_take(give, e, dst)) return false;
     for (size_t k = 0; k < give.size(); ++k) {
@@ -115,9 +168,8 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
     basalt::core::gpu_mem_info(&free_b, &total_b);
     const int64_t want_free = (int64_t) reserve << 20, mapped = xcache.mapped_bytes();
     const int64_t before = xcache.slots();
-    // what stays at least: the prompt path's smallest loan (256 tokens) and the 128 slots it must leave
-    const int64_t floor_slots = std::min<int64_t>(xcache.full_slots(),
-        128 + (pf_parts.empty() || pf_parts[0].first < 0 ? 0 : part_slots(pf_parts[0], 256)));
+    // what stays at least: the prompt path's smallest loan (256 tokens) and the slots it must leave
+    const int64_t floor_slots = shrink_floor_slots();
     std::string note;
     if ((int64_t) free_b < want_free) {
         const int64_t floor_b = xcache.bytes_of(floor_slots);
@@ -143,7 +195,7 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
         const int64_t live = xcache.slots();
         std::string ferr;
         std::vector<std::pair<int32_t, int32_t>> keep_out;
-        struct Fill { int32_t slot; const uint8_t* b; int64_t bytes; };
+        struct Fill { int32_t slot; const uint8_t* b; int64_t bytes; bool file; };
         std::vector<Fill> fills;
         for (const auto& [i, slot] : vram_evicted) {
             if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
@@ -165,7 +217,8 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
                 e = "VRAM: refilling the cache failed: an expert has no RAM copy";
                 return false;
             }
-            fills.push_back({slot, b, (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer)});
+            fills.push_back({slot, b, (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer),
+                             srcp->resident_blob(layer, pick % g.n_expert) == nullptr});
             host_res[(size_t) pick] = slot;
         }
         // after a SLEEP the RAM copy is registered again in address order (WAKE): the copies follow it
@@ -185,6 +238,17 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
         }
         vram_evicted.swap(keep_out);
         if (!xcache.sync_queued(ferr)) { e = "VRAM: " + ferr; return false; }
+        size_t from_file = 0;
+        uint64_t file_bytes = 0;
+        for (const Fill& f : fills)
+            if (f.file) {
+                ++from_file;
+                file_bytes += (uint64_t) f.bytes;
+            }
+        if (from_file > 0) {
+            basalt::log::info("basalt serve", "VRAM: %zu of the %zu experts refilled were read from the file (%.0f MiB): "
+                              "they had no RAM copy", from_file, fills.size(), (double) file_bytes / 1048576.0);
+        }
         res_upload();
         relend();
         // the slots hold the experts again: every expert in a slot below the loan has its RAM home freed (the
@@ -219,7 +283,132 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
                   (long long) (free_b >> 20), (long long) o.prefill_chunk, (long long) (src.homes_bytes() >> 20));
     if (reply != nullptr) *reply = line;
     else std::fputs(line, stdout);
+    if (!bare && !for_sleep) vram_posted_mib = reserve;
     return true;
+}
+
+// --start-asleep, before the first command: the load placed the tiers' experts, backed and read only the cache's kept
+// slots, and gave every peer tier's slots back unread.  The cache now backs its floor (what a sleep keeps), the floor's
+// slots past the read ones are read from the file, and the rest of the placed experts become the ones a shrink took out:
+// the state a sleep leaves, so the server's SLEEP finds nothing to give up and the wake fills the tiers.  A request
+// before any SLEEP fills them first (boot_wake).
+int QfnRuntime::boot_shrink() {
+    if (!o.serve || !o.start_asleep) return 0;
+    const auto t0 = Clock::now();
+    std::string e;
+    if (!o.peer_exclusive) {   // placed but not read at their fill, so already asleep (PeerExperts::sleep returns)
+        std::vector<basalt::core::PeerExperts*> peers_all;
+        if (peer.valid()) peers_all.push_back(&peer);
+        for (auto& xpe : xpeers)
+            if (xpe && xpe->valid()) peers_all.push_back(xpe.get());
+        for (basalt::core::PeerExperts* p : peers_all)
+            if (!p->sleep(e)) {
+                basalt::log::error("basalt serve", "--start-asleep: the peer tier on CUDA%d cannot give its slots back: "
+                                   "%s", p->device(), e.c_str());
+                return 1;
+            }
+    }
+    int64_t read_now = 0;
+    uint64_t read_bytes = 0;
+    if (xcache.deferred()) {
+        xcache.settle();
+        // the floor a sleep keeps, backed whole: grow maps the segments that end within what it is given, so the one the
+        // floor ends in is included by asking up to a head segment more
+        const int64_t floor_slots = shrink_floor_slots();
+        if (!xcache.grow(xcache.bytes_of(floor_slots) + std::max<int64_t>(xcache.segment_bytes(), 1ll << 30), e)) {
+            basalt::log::error("basalt serve", "--start-asleep: the expert cache's floor could not be backed: %s",
+                               e.c_str());
+            return 1;
+        }
+        const int64_t live = xcache.slots();
+        for (size_t i = 0; i < host_res.size(); ++i) {
+            const int64_t layer = (int64_t) i / g.n_expert, ex = (int64_t) i % g.n_expert;
+            const int32_t slot = xcache.slot_of(layer, ex);
+            if (slot < kCacheKeptSlots || host_res[i] >= 0) continue;   // read at the load, or not placed
+            if (slot >= live) {
+                vram_evicted.emplace_back((int32_t) i, slot);
+                continue;
+            }
+            const int64_t bytes = (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer);
+            const uint8_t* b = srcp->blob(layer, ex);
+            if (b == nullptr || !xcache.fill_slot_queued(slot, b, e, bytes)) {
+                basalt::log::error("basalt serve", "--start-asleep: reading the cache's floor failed: %s",
+                                   b == nullptr ? "an expert has no bytes" : e.c_str());
+                return 1;
+            }
+            host_res[i] = slot;
+            ++read_now;
+            read_bytes += (uint64_t) bytes;
+        }
+        if (!xcache.sync_queued(e)) {
+            basalt::log::error("basalt serve", "--start-asleep: %s", e.c_str());
+            return 1;
+        }
+        res_upload();
+        relend();
+    }
+    boot_asleep = true;
+    start_placement_due = true;   // READY's placement is not the tiers' yet: PROBE adapt takes the first fill's
+    size_t free_b = 0, total_b = 0;
+    basalt::core::gpu_mem_info(&free_b, &total_b);
+    basalt::log::info("basalt serve", "--start-asleep: the expert cache backs %lld of its %lld slots (%.2f GiB; %lld read "
+                      "now, %.0f MiB), %zu experts are read at the first wake%s; %lld MiB of VRAM free, in %.0f ms",
+                      (long long) xcache.slots(), (long long) xcache.full_slots(),
+                      (double) xcache.mapped_bytes() / 1073741824.0, (long long) read_now,
+                      (double) read_bytes / 1048576.0, vram_evicted.size(),
+                      peer.valid() && !o.peer_exclusive ? ", the peer tiers' too" : "",
+                      (long long) (free_b >> 20), std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+    return 0;
+}
+
+// A request after --start-asleep with no SLEEP before it: the tiers are filled first, as a wake fills them (the cache
+// from RAM homes or the file, each peer tier from the RAM copy or the file).
+bool QfnRuntime::boot_wake(std::string& e) {
+    const auto t0 = Clock::now();
+    std::vector<basalt::core::PeerExperts*> peers_all;
+    if (peer.valid()) peers_all.push_back(&peer);
+    for (auto& xpe : xpeers)
+        if (xpe && xpe->valid()) peers_all.push_back(xpe.get());
+    // a copy the load read only in part (--sleep-free-ram-mib) is not registered yet: as a wake, the copy is registered
+    // beside the refill, and what is given back is read back in the background after it
+    std::string rerr;
+    const bool repin = src.complement_unpinned();
+    std::function<bool(const void*, uint64_t)> ready;
+    if (repin) {
+        src.repin_start(4);
+        ready = [this](const void* p, uint64_t n) { return src.repin_wait(p, n); };
+    }
+    for (basalt::core::PeerExperts* p : peers_all)
+        if (p->asleep() && (!p->wake(e, ready) || !p->wake_wait(e))) {
+            e = "the peer tier on CUDA" + std::to_string(p->device()) + " could not be filled: " + e;
+            if (repin) (void) src.repin_finish(rerr);
+            return false;
+        }
+    std::string quiet;
+    // the reserve the server set last (POST /v1/vram while the tiers were unfilled), else the start's
+    const std::string vram = vram_posted_mib >= 0 ? "VRAM " + std::to_string(vram_posted_mib) : "VRAM";
+    if (xcache.segmented() && !xcache.per_layer_admission() && !vram_command(vram, e, true, &quiet)) {
+        if (repin) (void) src.repin_finish(rerr);
+        return false;
+    }
+    if (repin && !src.repin_finish(e)) return false;
+    if (src.dropped_bytes() > 0 && !src.stream_start(rerr))
+        basalt::log::warn("basalt serve", "--start-asleep: the RAM copy is not read back (%s); its experts are read from "
+                          "the file", rerr.c_str());
+    boot_asleep = false;
+    note_start_placement();
+    basalt::log::info("basalt serve", "--start-asleep: a request came before the sleep; the expert tiers filled in %.0f ms",
+                      std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+    return true;
+}
+
+// The placement PROBE adapt puts back, after --start-asleep: the one the tiers have once they first fill (READY's
+// had the cache's kept slots only and no peer tier).
+void QfnRuntime::note_start_placement() {
+    if (!start_placement_due) return;
+    start_placement_due = false;
+    res_at_start = host_res;
+    peer_at_start = peer.valid() ? peer.residency() : std::vector<int32_t>();
 }
 
 int QfnRuntime::init_memory() {
@@ -228,10 +417,13 @@ int QfnRuntime::init_memory() {
     if (const uint64_t held = basalt::core::host_plan_release(); held > 0)
         basalt::log::info("basalt serve", "RAM: %.2f GiB held for host buffers not made, given back",
                           (double) held / 1073741824.0);
-    if (srcp == &src && src.complement_ready() && o.resident_budget == 0) {
+    // (--start-asleep with the copy's tail unread: those experts look left out, and the first wake reads them back)
+    if (srcp == &src && src.complement_ready() && o.resident_budget == 0 && src.dropped_bytes() == 0) {
         int64_t n_top = 0;
         const uint64_t add = src.top_up(stages.empty() ? profile : profile_all, [&](int32_t l, int32_t e) {
-            return host_res[(size_t) l * g.n_expert + (size_t) e] >= 0 || (peer.valid() && peer.has(l, e));
+            // (--start-asleep: also the experts placed in slots the first wake fills)
+            return host_res[(size_t) l * g.n_expert + (size_t) e] >= 0 || (xcache.deferred() && xcache.slot_of(l, e) >= 0) ||
+                   (peer.valid() && peer.placed(l, e));
         }, o.resident_pin, n_top);
         if (add > 0) {
             basalt::platform::watch_resident_ram(true, src.resident_bytes() + add);

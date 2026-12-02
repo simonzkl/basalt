@@ -142,6 +142,9 @@ void QfnRuntime::sleep_command(bool down, std::string& verr) {
     // fails WAKE: the server then starts the engine again.
     std::string reply, uerr;
     const auto tp = Clock::now();
+    // a read-back still running from the last wake stops first, and what it read is kept: the copy gives pages back
+    // and is unregistered below
+    if (down) src.stream_stop();
     const bool repin = !down && src.complement_unpinned();
     std::function<bool(const void*, uint64_t)> ready;
     if (repin) {
@@ -156,13 +159,51 @@ void QfnRuntime::sleep_command(bool down, std::string& verr) {
     std::vector<std::string> perrs(all_peers.size());
     for (size_t i = 0; i < all_peers.size(); ++i)
         peer_ok[i] = (uint8_t) (down ? all_peers[i]->sleep(perrs[i]) : all_peers[i]->wake(perrs[i], ready));
+    const bool unpinned_before = src.complement_unpinned();
+    sleeping_down = down;
     vram_command(down ? "VRAM " + std::to_string(1ll << 30) : std::string("VRAM"), verr, true, &reply);
+    sleeping_down = false;
     if (repin) {
         if (!src.repin_finish(uerr) && verr.empty()) verr = "WAKE: " + uerr;
         basalt::log::info("basalt serve", "WAKE: the RAM copy registered again beside the caches' refill "
                           "in %.0f ms", std::chrono::duration<double, std::milli>(Clock::now() - tp).count());
     }
-    if (down && verr.empty() && src.complement_ready()) {
+    // what SLEEP gave back of the RAM copy is read back in the background from here, while requests run: until each
+    // chunk is published (between decode windows, apply_pending, and between a prompt's chunks) its experts are read
+    // from the file
+    if (!down && verr.empty() && src.dropped_bytes() > 0) {
+        std::string serr;
+        if (!src.stream_start(serr))
+            basalt::log::warn("basalt serve", "WAKE: the RAM copy is not read back (%s); its experts are read from the "
+                              "file", serr.c_str());
+    }
+    // a SLEEP that failed after its RAM copy gave pages back for the cache's experts: the copy is read back and
+    // registered again, as a WAKE does, before the engine serves again
+    if (down && !verr.empty() && (src.dropped_bytes() > 0 || (src.complement_unpinned() && !unpinned_before))) {
+        uint64_t back = 0;
+        std::string rerr, perr;
+        (void) src.restore_resident(back, rerr);
+        if (src.complement_unpinned()) {
+            src.repin_start(4);
+            if (!src.repin_finish(perr))
+                basalt::log::error("basalt serve", "SLEEP failed and the RAM copy could not be registered again (%s): its "
+                                   "experts are read by the CPU only until the next WAKE", perr.c_str());
+        }
+        // what the RAM's room held back now is read back in the background, as after a WAKE (the SLEEP stopped any
+        // read-back that was running)
+        std::string serr;
+        const bool stream = src.dropped_bytes() > 0 && !src.complement_unpinned() && src.stream_start(serr);
+        basalt::log::warn("basalt serve", "SLEEP failed after the RAM copy gave pages back: %.0f MiB read back, %.0f MiB "
+                          "%s (%s)%s%s", (double) back / 1048576.0, (double) src.dropped_bytes() / 1048576.0,
+                          stream ? "read back in the background" : "stay with the file", verr.c_str(),
+                          serr.empty() ? "" : "; ", serr.c_str());
+    }
+    // the experts the cache gave up with no RAM copy (a start that slept first, or no room at an earlier sleep) are read
+    // into RAM homes from the file, so the wake refills them from RAM
+    if (down && verr.empty()) home_evicted_from_file();
+    if (verr.empty()) boot_asleep = false;   // asleep now, or awake with the tiers filled: the normal SLEEP and WAKE
+    if (!down && verr.empty()) note_start_placement();
+    if (down && verr.empty() && src.complement_ready() && !src.complement_unpinned()) {
         const auto tu = Clock::now();
         if (src.unpin_complement(uerr))
             basalt::log::info("basalt serve", "SLEEP: the RAM copy's registration dropped in %.0f ms",
@@ -192,12 +233,27 @@ void QfnRuntime::sleep_command(bool down, std::string& verr) {
     if (verr.empty()) std::fputs(reply.c_str(), stdout);
 }
 
-void QfnRuntime::between_requests(const std::string& line) {
+uint64_t QfnRuntime::sleep_ram(uint64_t bytes, std::string& note) { return src.drop_resident(bytes, note); }
+
+bool QfnRuntime::between_requests(const std::string& line) {
+    // --start-asleep with no SLEEP yet: the tiers are filled before the request.  A fill that fails ends the engine,
+    // as a failed WAKE does (the residency may already name slots the refill never wrote); the server starts it again
+    if (boot_asleep && line != "QUIT") {
+        std::string e;
+        if (!boot_wake(e)) {
+            basalt::log::error("basalt serve", "--start-asleep: the expert tiers could not be filled before the first "
+                               "request: %s", e.c_str());
+            std::printf("ERR --start-asleep: the expert tiers could not be filled: %s\n", e.c_str());
+            std::fflush(stdout);
+            return false;
+        }
+    }
     // every --expert-profile-save-every minutes, before the next request (at QUIT: after the loop)
     if (!heat.empty() && line != "QUIT" && o.expert_profile_save_min > 0 &&
         Clock::now() - profile_saved_at >= std::chrono::duration<double>(o.expert_profile_save_min * 60.0))
         save_profile("periodic");
     if (ba_job) { ba_thr.join(); ba_job = false; }   // (a request runs the same copy steps itself)
+    return true;
 }
 
 void QfnRuntime::after_input_start() { sp.should_stop = [&] { return halted(); }; }
@@ -230,7 +286,7 @@ void QfnRuntime::print_info() {
                     "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
                     "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                     "conversation_cache_mib=%lld conversation_cache_slots=%d "
-                    "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%d tail_role_token=%lld vram_elastic=%d%s quant=%s gpus=%s "
+                    "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%d tail_role_token=%lld vram_elastic=%d sleep_ram=%d%s quant=%s gpus=%s "
                     "ram_experts_mib=%lld engine=" BASALT_VERSION "\n",
                     (long long) n_vocab, (long long) o.max_context, o.kv.c_str(),
                     (long long) (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1
@@ -243,6 +299,7 @@ void QfnRuntime::print_info() {
                     pool.workers(), o.pcie_frac,
                     (long long) o.conversation_cache_mib, o.conversation_cache_slots,
                     (long long) o.conversation_cache_min_free_mib, o.conversation_cache_min_tokens, (long long) o.tail_role_token, o.vram_elastic && xcache.segmented() ? 1 : 0,
+                    gives_ram_back() ? 1 : 0,
                     o.batch > 0 ? (" batch_slots=" + std::to_string(o.batch) +
                                    " slot_cache=" + std::to_string(o.prompt_cache > 0 ? 1 : 0) +
                                    " slot0_solo=" + std::to_string(slot0_is_solo ? 1 : 0) +
@@ -271,7 +328,11 @@ int QfnRuntime::init_before_input() {
 int QfnRuntime::init_after_input() {
     if (const int code = init_memory()) return code;
     if (const int code = capture_windows()) return code;
-    return init_batch();
+    if (const int code = init_batch()) return code;
+    // --start-asleep: the tiers the load left unread take the state a sleep leaves, after every step above has set
+    // itself up against the whole cache (the prompt path's full chunk, the KV ceiling, the placement PROBE restores)
+    // and before the first command is read
+    return boot_shrink();
 }
 
 QfnRuntime::~QfnRuntime() {

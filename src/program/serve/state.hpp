@@ -106,7 +106,21 @@ public:
     virtual void probe_command(const std::string& line, std::string& e) = 0;
     virtual bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr) = 0;
     virtual void sleep_command(bool down, std::string& e) = 0;
-    virtual void between_requests(const std::string& line) = 0;
+    /// Whether SLEEP_RAM can give RAM back: the model holds a RAM copy of its experts that it can read back from the
+    /// file (the INFO line says so: sleep_ram=1).
+    virtual bool gives_ram_back() const { return false; }
+    /// SLEEP_RAM, asleep (gives_ram_back): gives at least `bytes` of the RAM copy of the experts back to the OS until
+    /// WAKE, which reads them back (room for the GPU state the driver parks). Returns the bytes given back; `note` says
+    /// why fewer.
+    virtual uint64_t sleep_ram(uint64_t bytes, std::string& note) {
+        (void) bytes;
+        (void) note;
+        return 0;
+    }
+    bool asleep = false;   ///< between a SLEEP that succeeded and the next WAKE or request
+    /// Before each request line (and QUIT).  false: the model cannot serve on (it printed the ERR line); the engine
+    /// ends, and the server starts it again.
+    virtual bool between_requests(const std::string& line) = 0;
     virtual Flow run_request() = 0;
     virtual void solo_draft_back(bool) {}
     /// Whether a capture or a read of `need` bytes of RAM may go ahead: only while the RAM guard reads its level as ok,

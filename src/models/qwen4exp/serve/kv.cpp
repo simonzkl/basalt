@@ -5,12 +5,19 @@
 
 namespace basalt::models::qwen4exp::serve {
 
+// what a VRAM shrink (a sleep, a lend) keeps at least: the prompt path's smallest loan (a 256-token chunk) and the
+// slots a loan leaves
+int64_t QfnRuntime::shrink_floor_slots() {
+    return std::min<int64_t>(xcache.full_slots(),
+                             kCacheKeptSlots + (pf_parts.empty() || pf_parts[0].first < 0 ? 0 : part_slots(pf_parts[0], 256)));
+}
+
 // the expert cache never shrinks below the slots the prompt path's smallest loan needs (a 256-token chunk, and
-// the 128 slots a loan leaves), so the next prompt can always be read
+// the slots a loan leaves), so the next prompt can always be read
 int64_t QfnRuntime::cache_floor_slots() {
     if (pf_parts.empty() || pf_parts[0].first < 0) return 0;
     const int64_t k = part_slots(pf_parts[0], 256);
-    int64_t f = k + 128;
+    int64_t f = k + kCacheKeptSlots;
     if (o.prefill_auto) f = std::max<int64_t>(f, (k * 100 + auto_lend_pct - 1) / auto_lend_pct);
     return std::min<int64_t>(f, xcache.full_slots());
 }

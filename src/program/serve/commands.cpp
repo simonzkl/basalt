@@ -186,9 +186,30 @@ Flow Runtime::dispatch() {
         // then (no shed, no admission wait from it), and judges a fresh one at the wake
         if (down && verr.empty()) basalt::platform::ram_guard_pause(true);
         if (!down) basalt::platform::ram_guard_pause(false);
+        asleep = down && verr.empty();
         if (!verr.empty()) std::printf("ERR %s\n", verr.c_str());
         std::fflush(stdout);
         stats_tick(true);
+        return Flow::next;
+    }
+    // SLEEP_RAM <bytes>, asleep: the RAM copy of the experts gives that much back, so the GPU state the driver is about
+    // to move into RAM fits; WAKE reads it back.  Reply: SLEEP_RAM given_mib=N.
+    if (line.rfind("SLEEP_RAM ", 0) == 0) {
+        char* end = nullptr;
+        const unsigned long long bytes = std::strtoull(line.c_str() + 10, &end, 10);
+        if (end == line.c_str() + 10 || *end != '\0') std::printf("ERR expected: SLEEP_RAM <bytes>\n");
+        else if (!gives_ram_back()) std::printf("ERR SLEEP_RAM: this model has no RAM copy of the experts to give back\n");
+        else if (!asleep) std::printf("ERR SLEEP_RAM: the engine is not asleep\n");
+        else {
+            const BusyScope busy_scope("sleep");
+            std::string note;
+            const uint64_t given = sleep_ram((uint64_t) bytes, note);
+            if (given < (uint64_t) bytes)
+                basalt::log::info("basalt serve", "SLEEP_RAM: %.0f of %.0f MiB given back (%s)", (double) given / 1048576.0,
+                                  (double) bytes / 1048576.0, note.c_str());
+            std::printf("SLEEP_RAM given_mib=%llu\n", (unsigned long long) (given >> 20));
+        }
+        std::fflush(stdout);
         return Flow::next;
     }
     if (line == "STATS") {   // the server's console: XSLOT and XMAP lines from now on (console_stats.hpp)
@@ -207,6 +228,7 @@ Flow Runtime::dispatch() {
         return Flow::next;
     }
     basalt::platform::ram_guard_pause(false);   // a request without a WAKE first: the guard judges again
+    asleep = false;
     admit_slot = -1;
     solo_slot = -1;
     if (line.rfind("SGEN ", 0) == 0 || line.rfind("SGENI ", 0) == 0) {   // SGEN <slot> <max_new> ...: a GEN in that slot
@@ -242,7 +264,7 @@ Flow Runtime::dispatch() {
         if (admit_hold) rest.erase(more, 7);
         line = std::string(bimg ? "GENI 1" : "GEN 1") + rest;
     }
-    between_requests(line);
+    if (!between_requests(line)) return Flow::error;
     if (line == "QUIT") return Flow::quit;
     // the watchdog watches a request from here until this iteration ends, whichever way it ends
     const BusyScope busy_scope("request");

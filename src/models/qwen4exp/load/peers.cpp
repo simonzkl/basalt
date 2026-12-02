@@ -45,11 +45,12 @@ bool TierPeers::peer_place(const basalt::model::PeerPlacement& p, std::string& e
         for (size_t j = 0; j < outside_.size() && j < p.owner.size(); ++j)
             if (p.owner[j] == (int) card) pick.push_back(outside_[j]);
         basalt::core::PeerExperts& t = tier(card);
-        if (!t.fill(pick, *in_.reads, err)) return false;
-        in_.after->push_back([&t](std::string& e) { return t.verify_fill(e); });
+        if (!t.fill(pick, *in_.reads, err, in_.read)) return false;
+        if (in_.read) in_.after->push_back([&t](std::string& e) { return t.verify_fill(e); });
         held += t.resident();
-        basalt::log::info("basalt generate", "peer GPU %d: %lld experts, %.2f GiB (read in the start's pass)", t.device(),
-                          (long long) t.resident(), t.gib());
+        basalt::log::info("basalt generate", "peer GPU %d: %lld experts, %.2f GiB (%s)", t.device(),
+                          (long long) t.resident(), t.gib(),
+                          in_.read ? "read in the start's pass" : "placed; read at the first wake");
     }
     basalt::log::info("basalt generate", "with the main card's %lld experts that is %lld of %lld on the GPUs",
                       (long long) in_.main->slots(), (long long) held, (long long) (in_.n_layers * in_.n_expert));

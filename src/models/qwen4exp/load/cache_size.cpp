@@ -305,6 +305,11 @@ int cache_size(Context& context) {
         // it is short of the reserve the cache is reopened smaller.
         int failed = 0;
         int zero_reads = 0;
+        // --start-asleep: a segmented cache backs only the slots the load reads (the first wake backs the rest), so
+        // the start never holds the VRAM the cache will take.  Only where the experts are placed from the profile and
+        // looked up through the residency table (the host-side path, --no-pool or --no-capture, fills any slot)
+        if (o.serve && o.start_asleep && !profile.empty() && !o.no_pool && !o.no_capture)
+            xcache.set_initial_slots(kCacheKeptSlots);
         for (int attempt = 0;; ++attempt) {
             bool ok = false;
             {
@@ -325,7 +330,8 @@ int cache_size(Context& context) {
                 }
                 return fatal_start_error(err);
             }
-            if (!auto_cache || attempt - failed >= 6) break;
+            // (a cache backed only in part is not written past its backing: the first wake backs and fills the rest)
+            if (!auto_cache || attempt - failed >= 6 || xcache.deferred()) break;
             cudaMemset(xcache.device_slot(0), 0, (size_t) xcache.bytes());
             cudaDeviceSynchronize();
             size_t free_b = 0, total_b = 0;

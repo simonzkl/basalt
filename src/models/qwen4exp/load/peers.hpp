@@ -35,6 +35,7 @@ public:
         uint64_t reserve = 0;           ///< what every peer leaves free past its experts (--peer-reserve-mib, 128 MiB at least)
         std::function<uint64_t(size_t card)> keep;   ///< what a card keeps free besides: its prompt buffers and splits
         bool stages = false;            ///< a long prompt's chunk is read in stages over the cards
+        bool read = true;               ///< false: the tiers' experts are placed, not read (the start sleeps first)
     };
 
     /// The tiers: card 1's is `first`, card i's after it `more[i - 2]` (made as the cards open).

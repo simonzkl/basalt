@@ -78,23 +78,35 @@ int dispatch(Context& context) {
     // reads those from the SSD).  Called once the tiers are final.
     basalt::program::ExpertSpill tier_spill;   // the experts only the file holds, once the tiers are final
     auto report_expert_tiers = [&]() {
-        uint64_t b_vram = 0, b_peer = 0, b_ram = 0, b_top = 0, b_file = 0;
+        uint64_t b_vram = 0, b_peer = 0, b_ram = 0, b_top = 0, b_file = 0, b_later = 0;
         int64_t n_file = 0;
         const bool ram_ok = srcp == &src && src.complement_ready();
+        // (--start-asleep: the RAM copy's places the load left unread, read back at the first wake)
+        std::vector<uint8_t> later;
+        if (ram_ok && !src.given_back().empty()) {
+            later.assign((size_t) (g.n_layers * g.n_expert), 0);
+            for (const auto& p : src.given_back())
+                if (p.index < later.size()) later[p.index] = 1;
+        }
         // the arena holds every expert in RAM (opening it fails when it cannot), so nothing it serves is file-backed
         const bool arena_ok = srcp == &arena_src && arena_src.mapped();
         for (int64_t l = 0; l < g.n_layers; ++l) {
             const uint64_t blob = basalt::kernels::cpu::expert_layout().blob_bytes(l);
             for (int64_t e = 0; e < g.n_expert; ++e) {
                 const size_t i = (size_t) (l * g.n_expert + e);
-                bool on_gpu = (i < host_res.size() && host_res[i] >= 0);
+                // (--start-asleep: the experts placed in the cache's and the peers' slots that the first wake fills)
+                bool on_gpu = (i < host_res.size() && host_res[i] >= 0) || (xcache.deferred() && xcache.slot_of(l, e) >= 0);
                 for (const auto& st : stages) on_gpu = on_gpu || st->cache.slot_of(l, e) >= 0;
-                bool on_peer = peer.valid() && peer.has(l, e);
-                for (const auto& xpe : xpeers) on_peer = on_peer || (xpe->valid() && xpe->has(l, e));
+                bool on_peer = peer.valid() && peer.placed(l, e);
+                for (const auto& xpe : xpeers) on_peer = on_peer || (xpe->valid() && xpe->placed(l, e));
                 if (on_gpu) b_vram += blob;
                 else if (on_peer) b_peer += blob;
                 else if (arena_ok) b_ram += blob;
                 else if (ram_ok && src.has_resident(l, e)) (src.resident_in_top_up(l, e) ? b_top : b_ram) += blob;
+                else if (!later.empty() && later[i]) {
+                    b_ram += blob;
+                    b_later += blob;
+                }
                 else {
                     b_file += blob;
                     ++n_file;
@@ -108,8 +120,11 @@ int dispatch(Context& context) {
         constexpr double kGiB = 1073741824.0;
         auto pct = [&](uint64_t b) { return 100.0 * (double) b / total; };
         // RAM is the loaded copy (the bytes the loader reports); the top-up added after the load is shown beside it
-        char top[48] = "";
+        char top[96] = "";
         if (b_top > 0) std::snprintf(top, sizeof top, " + %.1f GiB topped up", (double) b_top / kGiB);
+        if (b_later > 0)
+            std::snprintf(top + std::strlen(top), sizeof top - std::strlen(top), " (%.1f GiB of it read at the first wake)",
+                          (double) b_later / kGiB);
         basalt::log::info("basalt generate", "experts live in VRAM %.1f GiB (%.0f%%), peer GPU %.1f GiB (%.0f%%), RAM "
                              "%.1f GiB%s (%.0f%%), file (SSD) %.1f GiB (%.0f%%); %.1f GiB in all",
                      (double) b_vram / kGiB, pct(b_vram), (double) b_peer / kGiB, pct(b_peer), (double) b_ram / kGiB, top,

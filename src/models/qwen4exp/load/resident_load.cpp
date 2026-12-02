@@ -1,3 +1,4 @@
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 
@@ -94,6 +95,40 @@ int resident_load(Context& context) {
         std::vector<std::pair<int32_t, int32_t>> gpu_only = peer_only;
         gpu_only.insert(gpu_only.end(), stage_held.begin(), stage_held.end());
         const auto& rank = stages.empty() ? profile : profile_all;
+        // --start-asleep: the copy is read only up to where the sleep's RAM stays free: the GPU state it holds (every
+        // card's, with the cache backing only its kept slots), --sleep-free-ram-mib, and the RAM homes the start-up
+        // sleep reads for the cache's experts past its kept slots (the copy leaves those out, except the prompt loan's,
+        // which it holds; the slots the sleep's floor keeps above the kept ones are counted too, so the room is never
+        // short); the first wake reads the rest
+        if (o.serve && o.start_asleep && o.sleep_free_ram_mib > 0 && xcache.deferred()) {
+            // the GPU state the sleep moves into RAM: what every card the engine computes on holds now (the main card,
+            // and the peer cards, whose tiers are placed but not backed)
+            uint64_t vram_used = 0;
+            int main_dev = 0;
+            (void) cudaGetDevice(&main_dev);
+            std::vector<int> devs{main_dev};
+            if (peer.valid()) devs.push_back(peer.device());
+            if (context.xpeers != nullptr)
+                for (const auto& xpe : *context.xpeers)
+                    if (xpe && xpe->valid()) devs.push_back(xpe->device());
+            for (const int d : devs) {
+                if (d != main_dev && cudaSetDevice(d) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    continue;
+                }
+                size_t vram_free = 0, vram_total = 0;
+                (void) basalt::core::gpu_mem_info(&vram_free, &vram_total);
+                vram_used += vram_total > vram_free ? vram_total - vram_free : 0;
+            }
+            (void) cudaSetDevice(main_dev);
+            const int64_t homed_to = lend_from >= 0 ? lend_from : xcache.full_slots();
+            uint64_t homes = 0;
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                for (int64_t e = 0; e < g.n_expert; ++e)
+                    if (const int32_t slot = xcache.slot_of(l, e); slot >= kCacheKeptSlots && slot < homed_to)
+                        homes += basalt::kernels::cpu::expert_layout().blob_bytes(l);
+            src.set_load_free(((uint64_t) o.sleep_free_ram_mib << 20) + vram_used + homes);
+        }
         bool resident_ok = src.plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only, lend_from,
                                                      resident_headroom, o.resident_budget, &rank);
         std::string whole_err;

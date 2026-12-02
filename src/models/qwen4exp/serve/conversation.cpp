@@ -550,6 +550,10 @@ int QfnRuntime::init_conversations() {
                                ms > 0.0 ? 1000.0 * (double) (at - pp_from) / ms : 0.0);
     };
     sp.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
+        // what the background read-back finished is read from RAM from the next chunk on, so a long prompt reads fewer
+        // experts from the file as it goes (the main thread, the prompt's thread waiting: experts only gain a RAM place).
+        // Not in a layer split: its last stage runs this on another thread while the first reads the next chunk.
+        if (!multi_gpu) src.stream_publish();
         std::vector<int32_t> nxt((size_t) T);
         for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) cur[(size_t) (p0 + t + 1)];
         // batched through the prompt path when it can (one GPU: a layer split's drafter is on the last stage)

@@ -133,13 +133,15 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         }
         else if (a == "--stop-eos") o.stop_eos = true;
         else if (a == "--serve") o.serve = true;
+        else if (a == "--start-asleep") o.start_asleep = true;
         else if (a == "--vision") { o.vision = true; o.vision_in_engine = true; }
         else if (a == "--vision-external") o.vision = true;
         else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
         else if (a == "--conversation-cache-dir") o.conversation_cache_dir = next("--conversation-cache-dir");
         else if (a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
                  a == "--conversation-cache-min-free-mib" || a == "--conversation-cache-disk-mib" ||
-                 a == "--conversation-cache-min-tokens" || a == "--ram-reserve-mib" || a == "--checkpoint-pool-mib") {
+                 a == "--conversation-cache-min-tokens" || a == "--ram-reserve-mib" || a == "--checkpoint-pool-mib" ||
+                 a == "--sleep-free-ram-mib") {
             const std::string value = next(a.c_str());
             int64_t number = 0;
             const auto result = std::from_chars(value.data(), value.data() + value.size(), number);
@@ -155,6 +157,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             else if (a == "--conversation-cache-min-tokens") o.conversation_cache_min_tokens = (int) number;
             else if (a == "--ram-reserve-mib") o.ram_reserve_mib = number;
             else if (a == "--checkpoint-pool-mib") o.checkpoint_pool_mib = number;
+            else if (a == "--sleep-free-ram-mib") o.sleep_free_ram_mib = number;
             else o.conversation_cache_slots = (int) number;
         }
         else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max(0LL, std::atoll(next("--prompt-cache-root")));
@@ -198,6 +201,15 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
     // a model whose slots come from its KV pool makes them itself (vLLM's max_num_seqs caps them); any other runs --batch's
     const int pooled = adapter != nullptr ? adapter->pool_slots(o) : 0;
     const char* count_flag = pooled > 0 ? "--max-running" : "--batch";
+    if (o.start_asleep && !o.serve) {
+        basalt::log::error("basalt", "--start-asleep takes --serve: the server puts the engine to sleep once it is ready");
+        return 2;
+    }
+    if (o.sleep_free_ram_mib > 0 && !o.start_asleep) {
+        basalt::log::error("basalt", "--sleep-free-ram-mib sizes --start-asleep's load; without it the server keeps the "
+                                     "room at each sleep (its sleep-free-ram-mib)");
+        return 2;
+    }
     if (pooled > 0 && o.batch_given) {
         basalt::log::error("basalt", "--batch %d (the server's parallel): %s makes its slots from its KV pool and takes no slot "
                                      "count; --max-running N (the server's max-running) caps the requests that run at once",

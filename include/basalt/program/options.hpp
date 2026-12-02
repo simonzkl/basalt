@@ -134,6 +134,14 @@ struct CommonOptions {
     int64_t video_pad_id = -1;             ///< the token that stands for a video group's rows: the pack's own, -1 for none
     /// Stay resident and take requests on stdin (see the --serve block in main).
     bool serve = false;
+    /// --start-asleep (--serve): the server sleeps the engine once it is ready, so a model that can leaves its VRAM
+    /// expert tiers unfilled at the load (their experts are read at the first wake); a request before that sleep fills
+    /// them first.  Models without such tiers load as always.
+    bool start_asleep = false;
+    /// --sleep-free-ram-mib (with --start-asleep): the RAM the sleep leaves free beside the GPU state it holds; the load
+    /// reads the RAM copy of the experts only up to where that much stays free, and the first wake reads the rest.
+    /// 0: the copy is read whole and the sleep gives back what it needs.
+    int64_t sleep_free_ram_mib = 0;
     bool generates = true;             ///< false: this run produces no tokens (a model flag says so)
     /// The vision path: keep a per-cell (t, h, w) rotary position table so --serve can take GENI requests (--vision and
     /// --vision-external).

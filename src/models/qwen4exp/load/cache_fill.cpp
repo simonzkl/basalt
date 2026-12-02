@@ -109,12 +109,19 @@ int cache_fill(Context& context) {
         const bool per_layer = xcache.per_layer_admission();
         const int64_t want = per_layer ? (int64_t) profile.size()
                                        : std::min<int64_t>((int64_t) profile.size(), xcache.slots());
-        uint64_t fill_bytes = 0;
+        uint64_t fill_bytes = 0, boot_unread = 0;
+        int64_t boot_unread_n = 0;
         uint64_t fill_total = 0;
         for (int64_t i = 0; i < want; ++i)
             fill_total += basalt::kernels::cpu::expert_layout().blob_bytes(profile[(size_t) i].first);
         cache_fill_bytes = fill_total;
-        // the slots are handed out in profile order, then the blobs are read and copied together
+        // the slots are handed out in profile order, then the blobs are read and copied together.  A start that
+        // sleeps before serving places every expert but reads only the slots a sleep keeps: the rest are filled at
+        // the first wake (the serving start shrinks the cache to its floor before its first command: boot_shrink)
+        const bool boot_asleep = o.serve && o.start_asleep && !per_layer && xcache.deferred();
+        if (o.serve && o.start_asleep && !boot_asleep)
+            basalt::log::warn("basalt generate", "--start-asleep: the expert cache is filled at the load (%s)",
+                              per_layer ? "its slots are laid out per layer" : "it is one allocation, not segments");
         std::vector<std::pair<int32_t, int32_t>> fill_pairs;
         std::vector<int32_t> fill_slots;
         for (int64_t i = 0; i < want; ++i) {
@@ -122,6 +129,12 @@ int cache_fill(Context& context) {
             if (slot == basalt::core::kNotResident) {
                 if (per_layer) continue;
                 break;
+            }
+            ++prefilled;
+            if (boot_asleep && slot >= kCacheKeptSlots) {
+                boot_unread += basalt::kernels::cpu::expert_layout().blob_bytes(profile[(size_t) i].first);
+                ++boot_unread_n;
+                continue;
             }
             fill_pairs.push_back(profile[(size_t) i]);
             fill_slots.push_back(slot);
@@ -132,7 +145,10 @@ int cache_fill(Context& context) {
             basalt::log::error("basalt generate", "the profile fill failed: %s", err.c_str());
             return 1;
         }
-        prefilled += (int64_t) fill_pairs.size();
+        // the slots placed but not read count as filled: the RAM copy is planned against the cache's placement (the
+        // experts it holds stay out of RAM), and the first wake fills them
+        if (boot_unread_n > 0) xcache.note_filled(boot_unread_n);
+
         // **AND ONE SLOT IS READ BACK AND COMPARED** once the pass has filled it.  A residency table that is right about
         // indices and wrong about bytes produces a plausible token, which is this project's most expensive failure mode;
         // the cache's own `verify_slot` is the check and it costs one blob-sized D2H at startup.
@@ -144,8 +160,10 @@ int cache_fill(Context& context) {
                                           (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(profile[0].first));
             });
         basalt::log::info("basalt generate", "pre-filled %lld of %lld slots from the profile (%.0f MB, read in the start's "
-                             "pass; slot 0 verified after it)",
-                     (long long) prefilled, (long long) (per_layer ? xcache.slots() : want), (double) fill_bytes / 1e6);
+                             "pass; slot 0 verified after it)%s",
+                     (long long) prefilled, (long long) (per_layer ? xcache.slots() : want), (double) fill_bytes / 1e6,
+                     boot_asleep ? ("; --start-asleep: " + std::to_string((long long) (boot_unread >> 20)) +
+                                    " MiB of them are read at the first wake").c_str() : "");
     }
 
     for (auto& stp : stages) {

@@ -133,6 +133,8 @@ bool QfnRuntime::adapt_peers(const std::vector<int32_t>& r0, std::string& perr) 
 }
 
 void QfnRuntime::apply_pending(bool wait, bool exchanges) {
+    // where places may change: the chunks the background read-back finished are read from RAM from here
+    if (exchanges) src.stream_publish();
     if (peer.valid()) {
         if (!wait) peer.apply_pending(wait);
         else if (peer_landing) { peer.apply_pending(true); peer_landing = false; }

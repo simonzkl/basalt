@@ -96,6 +96,8 @@ int resident_plan(Context& context) {
         };
         // the prompt stages, when the split is still wanted with its stages laid out (prompt_split cuts their layers)
         in.stages = context.split_want != nullptr && *context.split_want && context.pstages != nullptr && !context.pstages->empty();
+        // a start that sleeps before serving leaves the tiers unread (an exclusive tier has nothing to wake from)
+        in.read = !(o.serve && o.start_asleep && !o.peer_exclusive);
         context.peers->set_open(in);
         if (!context.peers->peer_open(o.gpus, err)) {
             basalt::log::error("basalt", "%s", err.c_str());
