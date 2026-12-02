@@ -112,7 +112,6 @@ uint64_t resident_restore_first(const std::vector<DroppedPlace>& dropped, uint64
 
 namespace {
 const char* held_as(bool pinned, bool locked) { return pinned ? "page-locked" : locked ? "locked" : "pageable"; }
-double gib_of(uint64_t b) { return (double) b / 1073741824.0; }
 double mib_of(uint64_t b) { return (double) b / 1048576.0; }
 }  // namespace
 
