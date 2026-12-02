@@ -3,6 +3,7 @@
 #include "context.hpp"
 
 #include "basalt/artifact/dequant.hpp"
+#include "basalt/core/huge_pages.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
@@ -339,7 +340,11 @@ int prompt_split(Context& context) {
     }
     if (split_stages == 0) peers.peer_drop_stages();   // the start line shows no prompt layers
     // ---- the start's one pass: every byte the phases queued lands, then what needs them landed runs
-    if (!basalt::core::place_start(*context.loader, *context.reads, err)) return fatal_start_error("reading the model: " + err);
+    {   // the RAM copy of the experts fills in this pass: huge pages while the OS gives them cheaply
+        const basalt::core::HugePageWatch huge(src.resident_arena(), src.resident_bytes(), "the RAM copy's load");
+        if (!basalt::core::place_start(*context.loader, *context.reads, err))
+            return fatal_start_error("reading the model: " + err);
+    }
     for (auto& step : *context.after)
         if (!step(err)) return fatal_start_error(err);
     context.after->clear();

@@ -42,6 +42,15 @@ void advise_hugepages(void* p, uint64_t bytes);
 /// ones.  `advise_hugepages` asks for them again.  A hint, never an error; null and empty ranges are ignored.
 void advise_no_hugepages(void* p, uint64_t bytes);
 
+/// The OS's own counts since it started, for the whole system: page faults given a transparent huge page, faults that
+/// wanted one and fell back to ordinary pages, and faults the OS stalled to compact RAM for one (and how many of those
+/// failed).  On Linux from /proc/vmstat.
+struct HugePageCounts {
+    uint64_t given = 0, fell_back = 0, compact_stalls = 0, compact_fails = 0;
+};
+/// False where the OS keeps no such counts (Windows, a Linux kernel without transparent huge pages).
+bool huge_page_counts(HugePageCounts& out);
+
 /// Asks the OS to give back what it holds for [off, off + bytes) of a mapped file view that starts at `base` and is
 /// `view_bytes` long: the range widened to whole pages, because those are what can be given back, and clipped to the
 /// view. False when the OS refused or the range leaves the view. Windows takes the pages out of the process's working

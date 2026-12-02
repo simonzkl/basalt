@@ -1,6 +1,7 @@
 // src/core/expert_source_give_back.cpp - the RAM copy of the experts giving pages back while the engine sleeps, and
 // reading them back from the file after it wakes (at once, or in the background a chunk at a time).
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/huge_pages.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/platform/memory.hpp"
@@ -303,9 +304,6 @@ bool FileExpertSource::read_back(ReadBack& rb, bool registers, std::string& err)
         add_read(plan, file, (int64_t) (p.index / (size_t) n_expert_), (int64_t) (p.index % (size_t) n_expert_),
                  arena + (size_t) p.off);
     }
-    // filled with ordinary pages: in RAM as tight as at a wake, the OS stops to compact RAM for each 2 MiB huge page
-    // and mostly fails, giving ordinary pages anyway; huge pages are asked for again once the range is in
-    basalt::platform::advise_no_hugepages(arena + rb.from, rb.to - rb.from);
     Loader loader;
     std::string rerr;
     const auto t0 = std::chrono::steady_clock::now();
@@ -344,7 +342,6 @@ bool FileExpertSource::read_back(ReadBack& rb, bool registers, std::string& err)
         (void) cudaGetLastError();
     }
     if (!read) (void) basalt::platform::discard_pages(arena + rb.from, rb.to - rb.from);
-    basalt::platform::advise_hugepages(arena + rb.from, rb.to - rb.from);
     return read;
 }
 
@@ -431,6 +428,8 @@ bool FileExpertSource::restore_resident(uint64_t& restored, std::string& err) {
                                                         basalt::platform::system_page_size(), budget, rb.to);
         rb.places.assign(dropped_.begin(), dropped_.begin() + (ptrdiff_t) k);
         if (rb.to > rb.from) {
+            const basalt::core::HugePageWatch huge((uint8_t*) complement_arena_ + rb.from, rb.to - rb.from,
+                                                   "the RAM copy read back");
             if (!read_back(rb, registers, err)) ok = false;
             else {
                 commit_read_back(rb);
@@ -499,6 +498,8 @@ void FileExpertSource::stream_run(const std::vector<detail::DroppedPlace>& place
                                   const std::vector<detail::DroppedPlace>& top, uint64_t from, uint64_t end,
                                   bool registers) {
     constexpr uint64_t kChunk = 512ull << 20;   // a chunk's pages are read, then registered, then published at once
+    const basalt::core::HugePageWatch huge(end > from ? (uint8_t*) complement_arena_ + from : nullptr,
+                                           end > from ? end - from : 0, "the RAM copy read back in the background");
     const uint64_t page = basalt::platform::system_page_size();
     size_t first = 0;
     bool said_wait = false;

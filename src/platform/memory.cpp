@@ -806,6 +806,27 @@ void advise_hugepages(void* p, uint64_t bytes) {
 #endif
 }
 
+bool huge_page_counts(HugePageCounts& out) {
+    out = HugePageCounts{};
+#if defined(_WIN32)
+    return false;
+#else
+    std::FILE* f = std::fopen("/proc/vmstat", "r");
+    if (f == nullptr) return false;
+    char name[64];
+    unsigned long long v = 0;
+    bool any = false;
+    while (std::fscanf(f, "%63s %llu", name, &v) == 2) {
+        if (std::strcmp(name, "thp_fault_alloc") == 0) out.given = v, any = true;
+        else if (std::strcmp(name, "thp_fault_fallback") == 0) out.fell_back = v;
+        else if (std::strcmp(name, "compact_stall") == 0) out.compact_stalls = v;
+        else if (std::strcmp(name, "compact_fail") == 0) out.compact_fails = v;
+    }
+    std::fclose(f);
+    return any;
+#endif
+}
+
 void advise_no_hugepages(void* p, uint64_t bytes) {
     if (p == nullptr || bytes == 0) return;
 #if defined(_WIN32)

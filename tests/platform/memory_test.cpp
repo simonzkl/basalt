@@ -714,11 +714,28 @@ int discard_cases() {
     return !ok;
 }
 
+// huge_page_counts: Linux with transparent huge pages reads its counts, which only grow; Windows has none.
+int huge_page_counts_cases() {
+    using namespace basalt::platform;
+    HugePageCounts a, b;
+    const bool got = huge_page_counts(a);
+#if defined(_WIN32)
+    const bool ok = !got;
+    std::printf("huge page counts %-52s -> %s\n", "(Windows: none)", ok ? "ok" : "   <-- WRONG");
+#else
+    const bool ok = !got || (huge_page_counts(b) && b.given >= a.given && b.fell_back >= a.fell_back &&
+                             b.compact_stalls >= a.compact_stalls && b.compact_fails <= b.compact_stalls);
+    std::printf("huge page counts %-52s -> %s\n", got ? "read twice, never less" : "(no transparent huge pages here)",
+                ok ? "ok" : "   <-- WRONG");
+#endif
+    return !ok;
+}
+
 int main() {
     int fail_keeps = file_cache_keeps_cases() | ram_reserve_cases() | read_ahead_cases() | drop_view_cases() | discard_cases() |
                     guard_reclaim_cases() | reclaim_due_cases() | exhausted_message_cases() | ram_level_cases() |
                     admit_wait_cases() | guard_pause_cases() | stall_parse_cases() | stop_message_cases() |
-                    hugepages_hint_cases();
+                    hugepages_hint_cases() | huge_page_counts_cases();
     bool reduced = false;
     const uint64_t bytes = lock_test_bytes(reduced);
     if (bytes == 0) {
