@@ -388,6 +388,7 @@ class Router:
         why = []
 
         def fits():
+            del why[:]                                  # asked again after the RAM copy gave RAM back: the last word
             reason = svc.park_refusal(self.ram_floor_mib)
             if reason is None:
                 need = svc.park_need_mib()
@@ -402,7 +403,7 @@ class Router:
         deadline = time.time() + PARK_BUSY_WAIT_S
         while True:
             try:
-                out = svc.park(fits)
+                out = svc.park(fits, lambda: svc._sleep_ram_short(self.ram_floor_mib, self.cache.budget_mib))
             except EngineDied as e:                 # the wake after a refused park failed: the engine is ended
                 why.append(str(e))
                 out = "ended"

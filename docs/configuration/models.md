@@ -78,7 +78,8 @@ size of its file.
 
 - A swap parks the model it leaves when its state fits: within the budget, with the model's `sleep-free-ram-mib` (default 8 GiB)
   of RAM still free once the state is held (as for `idle-sleep`), and above the floor, which is the highest `ram-reserve-mib` of any model plus 1 GiB. Otherwise that model is
-  ended as without the setting, and the console says why (`not parked: ...`).
+  ended as without the setting, and the console says why (`not parked: ...`). A model with a RAM copy of its experts
+  (Flash-Next) first gives part of the copy back to make that room, as a sleep does; it is read back after the model wakes.
 - Parked models over the budget end least recently used first. A model that alone holds more than the budget is never parked.
 - While models are parked, the server checks the available RAM every 2 s; under the floor it ends the least recently used one
   (`unparked ...`). The engines' own RAM guard then never has to act for the parked ones.

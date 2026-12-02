@@ -629,10 +629,10 @@ class Service:
             if self.vision is not None and hasattr(self.vision, "unload"):
                 self.vision.unload()
 
-    def park(self, fits) -> str:
+    def park(self, fits, short=None) -> str:
         """End this model's turn by sleeping its engine, state kept in RAM, its sidecar encoder (if any) ended; see
         `sleep` for the answers. The router calls it between requests."""
-        out = self.sleep(fits=fits)
+        out = self.sleep(fits=fits, short=short)
         if out == "asleep" and self.vision is not None and hasattr(self.vision, "unload"):
             self.vision.unload()
         return out
@@ -719,9 +719,11 @@ class Service:
     SLEEP_FREE_RAM_MIB = 8192                            # RAM left free once the GPU state is in host memory (default)
     SLEEP_RAM_SLACK_MIB = 256                            # asked of the RAM copy beyond the shortfall: the readings drift
 
-    def sleep(self, idle_for: float | None = None, fits=None, external: bool = False) -> str:
+    def sleep(self, idle_for: float | None = None, fits=None, external: bool = False, short=None) -> str:
         """Put the engine to sleep between requests: its VRAM released, its process and RAM state kept, the next
-        request wakes it unless `external` holds it until POST /wake. `fits()` replaces the RAM check (it says why the state may not be held, None if it may).
+        request wakes it unless `external` holds it until POST /wake. `fits()` replaces the RAM check (it says why the
+        state may not be held, None if it may), and `short()` the MiB the RAM copy of the experts gives back when it
+        does not fit.
         "asleep", "not loaded", "busy", "no ram" or "unsupported"."""
         if not hasattr(self.engine, "sleep") or not self.engine.can_sleep():
             return "unsupported"
@@ -752,10 +754,12 @@ class Service:
                 return "unsupported"
             t = time.time()
             try:
-                # parking (`fits`) keeps the model's state in RAM: only the plain sleep has the RAM copy give RAM back,
-                # on an engine that has one to give (INFO sleep_ram=1)
-                gives = not fits and bool((getattr(self.engine, "info", None) or {}).get("sleep_ram"))
-                out = self.engine.sleep(ram_check=fits or self._sleep_fits, ram_short=self._sleep_ram_short if gives else None)
+                # an engine with a RAM copy of the experts to give (INFO sleep_ram=1) makes the room from it: a park
+                # (`fits`) asks for what its own check needs (`short`)
+                has_copy = bool((getattr(self.engine, "info", None) or {}).get("sleep_ram"))
+                gives = (not fits or short is not None) and has_copy
+                out = self.engine.sleep(ram_check=fits or self._sleep_fits,
+                                        ram_short=(short or self._sleep_ram_short) if gives else None)
             except ValueError as e:
                 if idle_for is not None:
                     self.sleep_refused_at = self.last_request_at or self.started_at
@@ -810,18 +814,24 @@ class Service:
             return f"RAM: {avail} MiB free, {used} MiB of GPU state to hold and {self.sleep_free_ram_mib} MiB to keep"
         return None
 
-    def _sleep_ram_short(self) -> int:
+    def _sleep_ram_short(self, floor_mib: int = 0, budget_mib: int = 0) -> int:
         """The MiB of RAM the engine's RAM copy of the experts gives back so its GPU state fits with sleep_free_ram_mib
-        left free (0: it fits, or a reading is unknown)."""
+        left free (0: it fits, or a reading is unknown). A park passes the router's RAM floor and its budget: the room
+        then keeps the larger of the two free, and the parked model holds no more than the budget."""
         avail, used = self._sleep_ram()
         if used is None or avail is None:
             return 0
-        short = used + self.sleep_free_ram_mib - avail
-        if short <= 0:
+        keep = max(self.sleep_free_ram_mib, floor_mib)
+        short = used + keep - avail
+        need = self.park_need_mib() if budget_mib else None
+        over = need - budget_mib if need is not None else 0
+        if max(short, over) <= 0:
             return 0
-        print(f"[server] sleep: {avail} MiB of RAM free, {used} MiB of GPU state to hold and {self.sleep_free_ram_mib} MiB "
-              f"to keep: asking the RAM copy of the experts for {short + self.SLEEP_RAM_SLACK_MIB} MiB", flush=True)
-        return short + self.SLEEP_RAM_SLACK_MIB
+        ask = max(short, over) + self.SLEEP_RAM_SLACK_MIB
+        print(f"[server] {'park' if budget_mib else 'sleep'}: {avail} MiB of RAM free, {used} MiB of GPU state to hold "
+              f"and {keep} MiB to keep" + (f", {need} MiB held of a {budget_mib} MiB budget" if over > 0 else "") +
+              f": asking the RAM copy of the experts for {ask} MiB", flush=True)
+        return ask
 
     def used_vram_mib(self) -> int | None:
         """VRAM in use on the engine's GPUs from NVML (every process on them); None when unreadable."""

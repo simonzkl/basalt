@@ -358,10 +358,24 @@ class SleepGivesRamBack(unittest.TestCase):
         self.assertEqual(script.sent, ["SLEEP", "WAKE"])
         self.assertNotIn("asking the RAM copy", " ".join(str(c.args[0]) for c in said.call_args_list))
 
-    def test_parking_keeps_the_copy(self):
+    def test_a_check_without_a_shortfall_keeps_the_copy(self):
         svc, e, script = self.make(avail_mib=8000, copy_mib=60000)
-        self.assertEqual(svc.sleep(fits=svc._sleep_fits), "no ram")    # the router's parking: state kept in RAM
+        self.assertEqual(svc.sleep(fits=svc._sleep_fits), "no ram")    # a check alone: nothing asked of the copy
         self.assertEqual(script.sent, ["SLEEP", "WAKE"])
+
+    def test_a_park_makes_its_room_from_the_copy(self):
+        svc, e, script = self.make(avail_mib=8000, copy_mib=60000)
+        with mock.patch("builtins.print"):
+            self.assertEqual(svc.park(svc._sleep_fits, lambda: svc._sleep_ram_short(3072, 100000)), "asleep")
+        self.assertEqual(script.sent, ["SLEEP", f"SLEEP_RAM {(6192 + svc.SLEEP_RAM_SLACK_MIB) << 20}"])
+
+    def test_a_park_keeps_the_larger_of_the_floor_and_the_setting_and_fits_the_budget(self):
+        svc, e, script = self.make(avail_mib=40000, copy_mib=60000)
+        with mock.patch("builtins.print") as said:
+            self.assertEqual(svc._sleep_ram_short(50000, 100000), 16000 + svc.SLEEP_RAM_SLACK_MIB)   # the floor
+            with mock.patch.object(svc, "park_need_mib", return_value=30000):
+                self.assertEqual(svc._sleep_ram_short(3072, 20000), 10000 + svc.SLEEP_RAM_SLACK_MIB)  # the budget
+        self.assertIn("30000 MiB held of a 20000 MiB budget", said.call_args[0][0])
 
 
 if __name__ == "__main__":

@@ -84,8 +84,13 @@ class ParkEngine(SwapEngine):
     def can_sleep(self):
         return True
 
+    gives = None                                    # what SLEEP_RAM does with the MiB asked (None: no RAM copy)
+
     def sleep(self, ram_check=None, ram_short=None, timeout=120.0):
         why = ram_check() if ram_check is not None else None
+        if why is not None and ram_short is not None and self.gives is not None:
+            self.gives(ram_short())
+            why = ram_check()
         if why is not None:
             raise ValueError(why)
         self.asleep = True
@@ -169,6 +174,42 @@ class Parking(Base):
         self.assertEqual(self.parked(), [])
         self.assertIn(("end", "A"), self.events)
         self.assertIn("not parked: A: it holds 2.9 GiB, over the 2.0 GiB budget, ended", self.out.getvalue())
+
+    def give_back(self, name, frees):
+        """`name`'s engine has a RAM copy to give back; what it gives clears the refusal when it reaches `frees`."""
+        engine, svc = self.engines[name], self.svcs[name]
+        engine.info = {"sleep_ram": 1}
+        self.HELD = dict(self.HELD)                     # this test's own: the class's stays as it is
+        asked = []
+
+        def gives(mib):
+            asked.append(mib)
+            if mib >= frees:
+                self.REFUSE.pop(name, None)
+                self.HELD[name] -= mib
+        engine.gives = gives
+        return asked
+
+    def test_a_park_short_of_ram_gives_part_of_the_copy_back_and_parks(self):
+        self.REFUSE = {"A": "RAM: 100 MiB free"}
+        asked = self.give_back("A", 1000)
+        with mock.patch.object(self.svcs["A"], "_sleep_ram_short", return_value=1200) as short:
+            self.chat("A")
+            self.chat("B")
+        short.assert_called_with(self.FLOOR, self.BUDGET)
+        self.assertEqual(asked, [1200])
+        self.assertEqual(self.parked(), ["A"])
+        self.assertIn("parked A: 1.8 GiB in RAM", self.out.getvalue())
+
+    def test_a_park_whose_copy_cannot_make_the_room_is_ended(self):
+        self.REFUSE = {"A": "RAM: 100 MiB free"}
+        asked = self.give_back("A", 5000)
+        with mock.patch.object(self.svcs["A"], "_sleep_ram_short", return_value=1200):
+            self.chat("A")
+            self.chat("B")
+        self.assertEqual(asked, [1200])
+        self.assertEqual(self.parked(), [])
+        self.assertIn("not parked: A: RAM: 100 MiB free, ended", self.out.getvalue())
 
     def test_a_ram_refusal_ends_the_model_and_says_why(self):
         self.REFUSE = {"A": "RAM: 100 MiB free"}
